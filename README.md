@@ -164,7 +164,8 @@ Die ausführliche Planung steht in [ROADMAP.md](ROADMAP.md).
 - [ ] Lernender Spamfilter
 - [ ] Optionales KI-Paket (lokal)
 - [ ] OAuth2 (Gmail, Microsoft)
-- [ ] Entwürfe, Anhänge senden, Signaturen
+- [x] Entwürfe: lokal gesichert und als Kopie im Entwürfe-Ordner
+- [ ] Anhänge senden, Signaturen
 - [ ] Verschlüsselte Datenbank
 - [ ] Fertige Pakete für Linux (z. B. Flatpak, AppImage)
 - [ ] Windows

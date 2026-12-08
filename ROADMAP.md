@@ -21,7 +21,8 @@
 - [ ] Mailtexte und Anhänge laden, Volltextsuche über Inhalte
 - [x] IDLE für sofortige Zustellung
 - [x] SMTP-Versand mit „Senden rückgängig"
-- [ ] Entwürfe, Anhänge senden, Signaturen, Formatierung
+- [x] Entwürfe (lokal gesichert, Kopie im Entwürfe-Ordner des Servers)
+- [ ] Anhänge senden, Signaturen, Formatierung
 
 ## Einstellungen
 
