@@ -1,0 +1,66 @@
+# The checks from AGENTS.md ("Prüfen vor der Übergabe") on every push and
+# pull request, so nothing depends on remembering them.
+name: Prüfen
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Systembibliotheken für Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev \
+            librsvg2-dev libayatana-appindicator3-dev libdbus-1-dev
+
+      # rustup reads rust-toolchain.toml and installs that version.
+      - name: Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Oberfläche – Abhängigkeiten
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Oberfläche – pnpm check
+        working-directory: apps/desktop
+        run: pnpm check
+
+      # Also needed by the Rust build: Tauri embeds apps/desktop/dist.
+      - name: Oberfläche – pnpm build
+        working-directory: apps/desktop
+        run: pnpm build
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace

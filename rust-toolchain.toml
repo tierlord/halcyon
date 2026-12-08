@@ -1,0 +1,6 @@
+# The Rust version Halcyon is built and tested with. Some dependencies need
+# a recent compiler (mail-parser 1.x needs at least 1.98), and an older
+# system Rust fails with confusing errors; rustup picks this one instead.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]
