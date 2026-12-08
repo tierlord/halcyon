@@ -55,7 +55,7 @@ pub fn discard_draft(app: AppHandle, state: State<'_, AppState>, id: i64) -> Cmd
 }
 
 #[tauri::command]
-pub fn drafts(state: State<'_, AppState>) -> CmdResult<Vec<StoredDraft>> {
+pub async fn drafts(state: State<'_, AppState>) -> CmdResult<Vec<StoredDraft>> {
     state.store.lock().map_err(err)?.drafts().map_err(err)
 }
 

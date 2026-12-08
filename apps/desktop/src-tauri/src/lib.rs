@@ -3,6 +3,11 @@
 //! Commands are thin wrappers around `halcyon-core`. Queries share one
 //! database connection; a sync opens its own, which SQLite's WAL mode lets
 //! run alongside the UI's reads.
+//!
+//! Tauri runs commands without `async` on the main thread, where they hold
+//! up the window while they wait for the database lock or read many rows.
+//! Queries that can take a moment (lists, search, cases, invoices) are
+//! therefore `async`; quick single-row writes stay plain.
 
 mod drafts;
 mod outbox;
@@ -168,7 +173,7 @@ fn folder_sort_key(folder: &FolderInfo) -> (u8, String) {
 }
 
 #[tauri::command]
-fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
+async fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
     let store = state.store.lock().map_err(err)?;
     let unread_by_folder = store.unread_counts_by_folder().map_err(err)?;
     let accounts = store
@@ -217,7 +222,7 @@ fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
 }
 
 #[tauri::command]
-fn messages(
+async fn messages(
     state: State<'_, AppState>,
     account_id: Option<i64>,
     role: Option<String>,
@@ -233,7 +238,7 @@ fn messages(
 
 /// Inbox mail since a time, for the window "Heute" shows (see `Store::inbox_since`).
 #[tauri::command]
-fn inbox_since(state: State<'_, AppState>, since: i64) -> CmdResult<Vec<MessageSummary>> {
+async fn inbox_since(state: State<'_, AppState>, since: i64) -> CmdResult<Vec<MessageSummary>> {
     state
         .store
         .lock()
@@ -243,7 +248,7 @@ fn inbox_since(state: State<'_, AppState>, since: i64) -> CmdResult<Vec<MessageS
 }
 
 #[tauri::command]
-fn search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<MessageSummary>> {
+async fn search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<MessageSummary>> {
     state
         .store
         .lock()
@@ -1405,7 +1410,7 @@ pub(crate) fn schedule_link(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn cases(state: State<'_, AppState>) -> CmdResult<Vec<CaseView>> {
+async fn cases(state: State<'_, AppState>) -> CmdResult<Vec<CaseView>> {
     state
         .store
         .lock()
@@ -1466,7 +1471,9 @@ fn record_interaction(
 }
 
 #[tauri::command]
-fn sources(state: State<'_, AppState>) -> CmdResult<Vec<halcyon_core::sources::SourceRecord>> {
+async fn sources(
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<halcyon_core::sources::SourceRecord>> {
     state
         .store
         .lock()
@@ -1534,13 +1541,13 @@ async fn remove_source(
 
 /// Invoices of a calendar year (local time), or all of them, newest first.
 #[tauri::command]
-fn invoices(state: State<'_, AppState>, year: Option<i32>) -> CmdResult<Vec<InvoiceRecord>> {
+async fn invoices(state: State<'_, AppState>, year: Option<i32>) -> CmdResult<Vec<InvoiceRecord>> {
     state.store.lock().map_err(err)?.invoices(year).map_err(err)
 }
 
 /// Years that have invoices, newest first.
 #[tauri::command]
-fn invoice_years(state: State<'_, AppState>) -> CmdResult<Vec<i32>> {
+async fn invoice_years(state: State<'_, AppState>) -> CmdResult<Vec<i32>> {
     state
         .store
         .lock()
@@ -1572,7 +1579,7 @@ fn set_invoice_kind(state: State<'_, AppState>, id: i64, kind: Option<String>) -
 }
 
 #[tauri::command]
-fn account_kinds(state: State<'_, AppState>) -> CmdResult<Vec<AccountKindInfo>> {
+async fn account_kinds(state: State<'_, AppState>) -> CmdResult<Vec<AccountKindInfo>> {
     state
         .store
         .lock()
@@ -1603,7 +1610,7 @@ fn download_dir() -> CmdResult<PathBuf> {
 /// shows it in the file manager, like [`save_attachment`]. The same file is
 /// reused when it is already there, so opening twice does not litter.
 #[tauri::command]
-fn open_invoice_file(state: State<'_, AppState>, id: i64) -> CmdResult<String> {
+async fn open_invoice_file(state: State<'_, AppState>, id: i64) -> CmdResult<String> {
     let file = state
         .store
         .lock()
@@ -1722,7 +1729,7 @@ fn remove_assignment(app: AppHandle, state: State<'_, AppState>, id: i64) -> Cmd
 }
 
 #[tauri::command]
-fn assignments(state: State<'_, AppState>) -> CmdResult<Vec<Assignment>> {
+async fn assignments(state: State<'_, AppState>) -> CmdResult<Vec<Assignment>> {
     state
         .store
         .lock()
@@ -1733,7 +1740,7 @@ fn assignments(state: State<'_, AppState>) -> CmdResult<Vec<Assignment>> {
 
 /// All bundles in display order, `other` last.
 #[tauri::command]
-fn bundles(state: State<'_, AppState>) -> CmdResult<Vec<Bundle>> {
+async fn bundles(state: State<'_, AppState>) -> CmdResult<Vec<Bundle>> {
     state.store.lock().map_err(err)?.bundles().map_err(err)
 }
 
@@ -1843,7 +1850,7 @@ struct MessageTurnInfo {
 }
 
 #[tauri::command]
-fn thread_turns(
+async fn thread_turns(
     state: State<'_, AppState>,
     message_ids: Vec<i64>,
 ) -> CmdResult<Vec<MessageTurnInfo>> {
@@ -1880,7 +1887,7 @@ fn thread_turns(
 
 /// Your own replies to the listed mail, so the list can show whole threads.
 #[tauri::command]
-fn sent_replies(
+async fn sent_replies(
     state: State<'_, AppState>,
     message_ids: Vec<String>,
 ) -> CmdResult<Vec<MessageSummary>> {
@@ -1895,7 +1902,10 @@ fn sent_replies(
 
 /// The mail of a case, wherever it is stored.
 #[tauri::command]
-fn messages_by_ids(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<Vec<MessageSummary>> {
+async fn messages_by_ids(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> CmdResult<Vec<MessageSummary>> {
     let store = state.store.lock().map_err(err)?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids.into_iter().take(2_000) {
@@ -1904,6 +1914,22 @@ fn messages_by_ids(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<Vec<M
         }
     }
     Ok(out)
+}
+
+/// Why Halcyon could not start, for the window that says so.
+#[derive(Clone, Serialize)]
+struct StartupFailure {
+    error: String,
+    path: String,
+}
+
+struct StartupState(Option<StartupFailure>);
+
+/// Asked first by the front end: `Some` means the database could not be
+/// opened, and the window shows that instead of the mail.
+#[tauri::command]
+fn startup_error(state: State<'_, StartupState>) -> Option<StartupFailure> {
+    state.0.clone()
 }
 
 fn default_db_path() -> PathBuf {
@@ -1925,25 +1951,43 @@ pub fn run() {
         .init();
 
     let db_path = default_db_path();
-    let store = Store::open(&db_path).expect("could not open the Halcyon database");
+    // Without its database Halcyon cannot work, but it still opens a window
+    // that says what went wrong instead of vanishing (see `startup_error`).
+    let mut builder = tauri::Builder::default();
+    let failure = match Store::open(&db_path) {
+        Ok(store) => {
+            builder = builder.manage(AppState {
+                db_path: db_path.clone(),
+                store: Mutex::new(store),
+                syncing: AtomicBool::new(false),
+                flushing: AtomicBool::new(false),
+                flush_again: AtomicBool::new(false),
+                watchers: watch::Watchers::default(),
+                outbox: outbox::Outbox::default(),
+                drafts: drafts::DraftSync::default(),
+                logo_semaphore: tokio::sync::Semaphore::new(4),
+                linking: AtomicBool::new(false),
+                link_again: AtomicBool::new(false),
+                verified_servers: Mutex::new(HashMap::new()),
+            });
+            None
+        }
+        Err(e) => {
+            tracing::error!(error = %e, path = %db_path.display(), "cannot open the database");
+            Some(StartupFailure {
+                error: e.to_string(),
+                path: db_path.display().to_string(),
+            })
+        }
+    };
 
-    tauri::Builder::default()
-        .manage(AppState {
-            db_path,
-            store: Mutex::new(store),
-            syncing: AtomicBool::new(false),
-            flushing: AtomicBool::new(false),
-            flush_again: AtomicBool::new(false),
-            watchers: watch::Watchers::default(),
-            outbox: outbox::Outbox::default(),
-            drafts: drafts::DraftSync::default(),
-            logo_semaphore: tokio::sync::Semaphore::new(4),
-            linking: AtomicBool::new(false),
-            link_again: AtomicBool::new(false),
-            verified_servers: Mutex::new(HashMap::new()),
-        })
+    builder
+        .manage(StartupState(failure))
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            if app.try_state::<AppState>().is_none() {
+                return Ok(());
+            }
             // Live mail from the start: watchers per account and one full
             // sync to catch up on what arrived while the app was closed.
             watch::restart(app.handle());
@@ -1954,6 +1998,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            startup_error,
             overview,
             messages,
             search,

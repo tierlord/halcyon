@@ -39,6 +39,11 @@ import { createMockCases, fromCaseView, type AsideCategory, type CaseItem, type 
 // e.g. for a first run on a phone without any account.
 const native = isTauri() && import.meta.env.VITE_HALCYON_MOCK !== '1'
 
+/** Why the app could not start (its database did not open), or null. */
+export function startupError(): Promise<{ error: string; path: string } | null> {
+  return isTauri() ? invoke('startup_error') : Promise.resolve(null)
+}
+
 export const isMock = !native
 
 export function overview(): Promise<Overview> {
