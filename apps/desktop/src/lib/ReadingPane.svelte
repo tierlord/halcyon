@@ -17,6 +17,7 @@
     hasJunk = false,
     onjunk,
     onacknowledge,
+    oneditdraft,
     embedded = false,
   }: {
     message: MessageSummary | null
@@ -29,6 +30,8 @@
     onjunk?: (m: MessageSummary) => void
     /** "Ich kenne den Absender" (or taking it back); a local note only. */
     onacknowledge?: (m: MessageSummary, on: boolean) => void
+    /** Continue a mail from the drafts folder in the editor. */
+    oneditdraft?: (m: MessageSummary) => void
     /** Inside another card (Heute): no pane chrome, compact toolbar, scrolls within its own max height. */
     embedded?: boolean
   } = $props()
@@ -289,6 +292,12 @@
   {#if message}
     {@const h = message.header}
     <div class="actions" class:stuck role="toolbar" aria-label="Aktionen">
+      {#if message.folder_role === 'drafts' && oneditdraft}
+        <button type="button" class="action" onclick={() => oneditdraft(message)}>
+          <Icon name="pencil" size={16} />
+          <span>Weiter bearbeiten</span>
+        </button>
+      {/if}
       <button type="button" class="action" onclick={() => onreply(message, 'reply')} title="Antworten (R)">
         <Icon name="reply" size={16} />
         <span>Antworten</span>

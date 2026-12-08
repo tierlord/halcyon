@@ -10,6 +10,7 @@ pub mod brand;
 pub mod bundles;
 pub mod cases;
 pub mod content;
+pub mod drafts;
 pub mod error;
 pub mod extract;
 pub mod filing;

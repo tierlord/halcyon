@@ -641,6 +641,27 @@ CREATE TABLE phishing_acknowledged (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 "#,
+    // 24: drafts (see `drafts`). `draft` is the editor's state as JSON;
+    // `server_message_id` names the copy in the drafts folder, if any;
+    // `upload_pending` is set when the local state is newer than that copy
+    // and the user left the editor. `draft_removals` keeps server copies
+    // that are no longer wanted until the server confirms they are gone.
+    r#"
+CREATE TABLE drafts (
+    id                INTEGER PRIMARY KEY,
+    account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    draft             TEXT NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    server_message_id TEXT,
+    upload_pending    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE draft_removals (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+);
+"#,
 ];
 
 /// Result of looking up a domain in the persistent brand logo cache.

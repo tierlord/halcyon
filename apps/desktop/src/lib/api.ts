@@ -19,6 +19,7 @@ import type {
   ServerConfig,
   SourceMode,
   SourceRecord,
+  StoredDraft,
   SyncUpdate,
   View,
 } from './types'
@@ -205,8 +206,27 @@ export function composeReply(
 }
 
 /** Queues a message; it leaves after the undo window. */
-export function sendMessage(draft: Draft): Promise<{ id: number; send_after: number }> {
-  return native ? invoke('send_message', { draft }) : mock.sendMessage(draft)
+/** Queues a message; `draftId` names the saved draft it came from, which then goes away. */
+export function sendMessage(draft: Draft, draftId: number | null = null): Promise<{ id: number; send_after: number }> {
+  return native ? invoke('send_message', { draft, draftId }) : mock.sendMessage(draft, draftId)
+}
+
+/**
+ * Saves the editor's state locally and returns the draft's id. With `leave`
+ * (the editor closes or is replaced) the copy in the drafts folder follows.
+ */
+export function saveDraft(id: number | null, draft: Draft, leave: boolean): Promise<number> {
+  return native ? invoke('save_draft', { id, draft, leave }) : mock.saveDraft(id, draft)
+}
+
+/** Throws a saved draft away, also on the server. */
+export function discardDraft(id: number): Promise<void> {
+  return native ? invoke('discard_draft', { id }) : mock.discardDraft(id)
+}
+
+/** Opens a mail from the drafts folder for editing. */
+export function editServerDraft(messageId: number): Promise<StoredDraft> {
+  return native ? invoke('edit_server_draft', { messageId }) : mock.editServerDraft(messageId)
 }
 
 /** Takes a waiting message back; null if it already left. */

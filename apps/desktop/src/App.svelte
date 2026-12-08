@@ -547,13 +547,46 @@
 
   // ----- writing -----------------------------------------------------------
 
-  let composing: Draft | null = $state(null)
-  // Bumped for every new composer, so a replaced one starts fresh.
+  /**
+   * The open editor. `session` tells one editor from the next: a replaced
+   * editor reports its kept text late, and that must not land in the new one.
+   */
+  type Composing = { session: number; draft: Draft; draftId: number | null | Promise<number | null> }
+  let composing: Composing | null = $state(null)
+  // Bumped to build the editor anew (a new message, or new text for it).
   let composerKey = $state(0)
+  let composerSession = 0
 
-  function openComposer(d: Draft) {
-    composing = d
+  function openComposer(d: Draft, draftId: number | null = null) {
+    composing = { session: ++composerSession, draft: d, draftId }
     composerKey++
+  }
+
+  /**
+   * An editor went away and kept its text as a draft. Still the open one
+   * (it moved to the other view): it starts again with that text. Closed or
+   * replaced: a short note says where the text is.
+   */
+  function keptDraft(session: number, d: Draft, draftId: Promise<number | null>) {
+    // Reported while the editor is torn down, where Svelte still shows the
+    // state from before the change; look once the change is through.
+    queueMicrotask(() => {
+      if (composing?.session === session) {
+        composing = { session, draft: d, draftId }
+        composerKey++
+      } else {
+        showToast({ kind: 'kept', draft: d, draftId }, 6000)
+      }
+    })
+  }
+
+  async function editDraft(m: MessageSummary) {
+    try {
+      const stored = await api.editServerDraft(m.id)
+      openComposer(stored.draft, stored.id)
+    } catch (e) {
+      errors = [...errors, String(e)]
+    }
   }
 
   function newMessage() {
@@ -598,6 +631,7 @@
     | { kind: 'undo'; id: number; until: number; subject: string }
     | { kind: 'busy' | 'done' | 'info'; text: string }
     | { kind: 'failed'; id: number; text: string }
+    | { kind: 'kept'; draft: Draft; draftId: Promise<number | null> }
   let toast: Toast | null = $state(null)
   let now = $state(Date.now())
   let toastTimer: ReturnType<typeof setTimeout> | undefined
@@ -614,8 +648,8 @@
     if (hideAfterMs) toastTimer = setTimeout(() => (toast = null), hideAfterMs)
   }
 
-  async function send(d: Draft) {
-    const ticket = await api.sendMessage(d)
+  async function send(d: Draft, draftId: number | null) {
+    const ticket = await api.sendMessage(d, draftId)
     composing = null
     showToast({ kind: 'undo', id: ticket.id, until: ticket.send_after * 1000, subject: d.subject })
   }
@@ -1156,6 +1190,7 @@
             ontoggleflag={toggleFlag}
             ondelete={(m) => deleteMessage(m)}
             onreply={reply}
+            oneditdraft={editDraft}
             hasJunk={hasJunkFolder(todayOpen)}
             onjunk={junkMessage}
             onacknowledge={acknowledgePhishing}
@@ -1183,10 +1218,13 @@
         {#if composing}
           {#key composerKey}
             <Composer
-              initial={composing}
+              initial={composing.draft}
+              draftId={composing.draftId}
+              session={composing.session}
               accounts={overview?.accounts ?? []}
               onsend={send}
               onclose={() => (composing = null)}
+              onkept={keptDraft}
             />
           {/key}
         {/if}
@@ -1238,6 +1276,7 @@
             ontoggleflag={toggleFlag}
             ondelete={(m) => deleteMessage(m)}
             onreply={reply}
+            oneditdraft={editDraft}
             hasJunk={hasJunkFolder(selected)}
             onjunk={junkMessage}
             onacknowledge={acknowledgePhishing}
@@ -1261,10 +1300,13 @@
         {#if composing}
           {#key composerKey}
             <Composer
-              initial={composing}
+              initial={composing.draft}
+              draftId={composing.draftId}
+              session={composing.session}
               accounts={overview?.accounts ?? []}
               onsend={send}
               onclose={() => (composing = null)}
+              onkept={keptDraft}
             />
           {/key}
         {/if}
@@ -1320,6 +1362,18 @@
       <button type="button" class="toast-x" onclick={() => (toast = null)} aria-label="Schließen">
         <Icon name="x" size={14} />
       </button>
+    {:else if toast.kind === 'kept'}
+      {@const t = toast}
+      <span>Als Entwurf gespeichert.</span>
+      <button
+        type="button"
+        class="toast-btn"
+        onclick={async () => {
+          const { draft, draftId } = t
+          toast = null
+          openComposer(draft, await draftId)
+        }}>Weiter schreiben</button
+      >
     {:else}
       <span>{toast.text}</span>
     {/if}

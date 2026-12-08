@@ -4,6 +4,7 @@
 //! database connection; a sync opens its own, which SQLite's WAL mode lets
 //! run alongside the UI's reads.
 
+mod drafts;
 mod outbox;
 mod watch;
 
@@ -42,6 +43,7 @@ struct AppState {
     flush_again: AtomicBool,
     watchers: watch::Watchers,
     outbox: outbox::Outbox,
+    drafts: drafts::DraftSync,
     logo_semaphore: tokio::sync::Semaphore,
     /// The case linker is running …
     linking: AtomicBool,
@@ -872,8 +874,10 @@ struct SendTicket {
 /// window unless [`cancel_send`] takes it back.
 #[tauri::command]
 fn send_message(
+    app: AppHandle,
     state: State<'_, AppState>,
     draft: halcyon_core::send::Draft,
+    draft_id: Option<i64>,
 ) -> CmdResult<SendTicket> {
     let store = state.store.lock().map_err(err)?;
     let account = store
@@ -899,7 +903,15 @@ fn send_message(
     let id = store
         .queue_outgoing(&draft, &built, send_after)
         .map_err(err)?;
+    // The draft has done its job; "Rückgängig" brings the text back as a
+    // new one.
+    if let Some(draft_id) = draft_id {
+        store.discard_draft(draft_id).map_err(err)?;
+    }
     drop(store);
+    if draft_id.is_some() {
+        drafts::schedule(&app);
+    }
     state.outbox.wake.notify_one();
     Ok(SendTicket { id, send_after })
 }
@@ -1924,6 +1936,7 @@ pub fn run() {
             flush_again: AtomicBool::new(false),
             watchers: watch::Watchers::default(),
             outbox: outbox::Outbox::default(),
+            drafts: drafts::DraftSync::default(),
             logo_semaphore: tokio::sync::Semaphore::new(4),
             linking: AtomicBool::new(false),
             link_again: AtomicBool::new(false),
@@ -1935,6 +1948,7 @@ pub fn run() {
             // sync to catch up on what arrived while the app was closed.
             watch::restart(app.handle());
             outbox::start(app.handle());
+            drafts::schedule(app.handle());
             schedule_link(app.handle());
             begin_sync(app.handle());
             Ok(())
@@ -1988,6 +2002,10 @@ pub fn run() {
             restore_turn,
             mask_message_preview,
             messages_by_ids,
+            drafts::save_draft,
+            drafts::discard_draft,
+            drafts::drafts,
+            drafts::edit_server_draft,
             inbox_since,
             sent_replies,
             placements,
