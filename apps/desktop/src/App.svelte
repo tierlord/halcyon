@@ -147,6 +147,30 @@
     }
   }
 
+  /** Arrow keys move a column edge in steps; Home goes back to the default width. */
+  function onResizeKey(which: 'sidebar' | 'list', e: KeyboardEvent) {
+    const step = e.shiftKey ? 64 : 16
+    const delta = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+    if (e.key === 'Home') {
+      e.preventDefault()
+      resetWidth(which)
+      return
+    }
+    if (!delta) return
+    e.preventDefault()
+    if (which === 'sidebar') {
+      const appW = appEl?.clientWidth ?? 1200
+      const maxAllowed = Math.max(MIN_SIDEBAR_W, Math.min(MAX_SIDEBAR_W, appW - MIN_LIST_W - MIN_PANE_W - 8))
+      sidebarWidth = Math.min(maxAllowed, Math.max(MIN_SIDEBAR_W, sidebarWidth + delta))
+    } else {
+      const contentW = contentEl?.clientWidth ?? 900
+      const maxAllowed = Math.max(MIN_LIST_W, contentW - MIN_PANE_W - 4)
+      listWidth = Math.min(maxAllowed, Math.max(MIN_LIST_W, listWidth + delta))
+    }
+    resizing = which
+    stopResize(which)
+  }
+
   function resetWidth(which: 'sidebar' | 'list') {
     if (which === 'sidebar') {
       sidebarWidth = DEFAULT_SIDEBAR_W
@@ -1094,13 +1118,20 @@
     oncontext={openContext}
   />
 
+  <!-- A focusable separator is a widget (WAI-ARIA "window splitter"); Svelte's check does not know that. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
   <div
     class="col-resizer"
     class:active={resizing === 'sidebar'}
     role="separator"
     aria-orientation="vertical"
     aria-label="Seitenleiste vergrößern oder verkleinern"
-    title="Ziehen zum Ändern der Breite (Doppelklick zum Zurücksetzen)"
+    title="Ziehen oder Pfeiltasten zum Ändern der Breite (Doppelklick oder Pos1 setzt zurück)"
+    tabindex="0"
+    aria-valuenow={sidebarWidth}
+    aria-valuemin={MIN_SIDEBAR_W}
+    aria-valuemax={MAX_SIDEBAR_W}
+    onkeydown={(e) => onResizeKey('sidebar', e)}
     onpointerdown={(e) => startResize('sidebar', e)}
     onpointermove={(e) => onResizeMove('sidebar', e)}
     onpointerup={() => stopResize('sidebar')}
@@ -1250,14 +1281,20 @@
           selectedId = null
         }}
       />
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
       <div
         class="col-resizer"
         class:active={resizing === 'list'}
         role="separator"
         aria-orientation="vertical"
         aria-label="Nachrichtenliste vergrößern oder verkleinern"
-        title="Ziehen zum Ändern der Breite (Doppelklick zum Zurücksetzen)"
-        onpointerdown={(e) => startResize('list', e)}
+        title="Ziehen oder Pfeiltasten zum Ändern der Breite (Doppelklick oder Pos1 setzt zurück)"
+        tabindex="0"
+    aria-valuenow={listWidth}
+    aria-valuemin={MIN_LIST_W}
+    aria-valuemax={900}
+    onkeydown={(e) => onResizeKey('list', e)}
+    onpointerdown={(e) => startResize('list', e)}
         onpointermove={(e) => onResizeMove('list', e)}
         onpointerup={() => stopResize('list')}
         onpointercancel={() => stopResize('list')}
@@ -1597,9 +1634,11 @@
     background: var(--surface);
     color: var(--text-muted);
   }
+  /* The same ring as every other control (the input itself draws none). */
   .search:focus-within {
     border-color: var(--highlight);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue-green) 25%, transparent);
+    outline: 2px solid var(--highlight);
+    outline-offset: 2px;
   }
   .search input {
     flex: 1;

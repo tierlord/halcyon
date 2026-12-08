@@ -249,7 +249,7 @@
       <button class="item" class:active={section === 'today'} onclick={() => onselectsection('today')}>
         <Icon name="mailopen" />
         <span class="label">Heute</span>
-        {#if needsYou}<span class="quiet-dot" title="Etwas wartet auf dich" aria-label="Etwas wartet auf dich"></span>{/if}
+        {#if needsYou}<span class="quiet-dot" title="Etwas wartet auf dich" aria-hidden="true"></span><span class="sr-only">, etwas wartet auf dich</span>{/if}
       </button>
     </li>
     <li>

@@ -471,10 +471,10 @@
                     data-group={g.key}
                     aria-expanded={open}
                     aria-controls={open ? 'order-panel' : undefined}
-                    aria-label={`${groupLabel(g)}, ${groupStatus(g)}${g.attention ? ', braucht einen Blick' : ''}`}
                     onclick={() => toggleGroup(g)}
                   >
-                    <span class="tile-art" style:--extra={layers - 1}>
+                    <!-- The name is the visible text, so speech input finds the tile by it. -->
+                    <span class="tile-art" style:--extra={layers - 1} aria-hidden="true">
                       {#each Array.from({ length: layers - 1 }, (_, i) => layers - 1 - i) as d (d)}
                         <span class="layer" style:--d={d} aria-hidden="true"></span>
                       {/each}
@@ -485,8 +485,9 @@
                       {@render avatar(g.brandEmail, g.name)}
                       {#if g.attention}<span class="attn" aria-hidden="true"></span>{/if}
                     </span>
-                    <span class="t-name">{groupLabel(g)}</span>
+                    <span class="t-name">{groupLabel(g)}<span class="sr-only">,</span></span>
                     <span class="t-status">{groupStatus(g)}</span>
+                    {#if g.attention}<span class="sr-only">, braucht einen Blick</span>{/if}
                   </button>
                 </li>
               {/each}
@@ -1132,12 +1133,13 @@
   .tile.open {
     background: color-mix(in srgb, var(--text) 7%, transparent);
   }
-  .tile.muted {
+  /* Arrived orders step back with their picture; the text keeps its contrast. */
+  .tile.muted .tile-art {
     opacity: 0.6;
   }
-  .tile.muted:hover,
-  .tile.muted.open,
-  .tile.muted:focus-visible {
+  .tile.muted:hover .tile-art,
+  .tile.muted.open .tile-art,
+  .tile.muted:focus-visible .tile-art {
     opacity: 0.9;
   }
   .tile-art {

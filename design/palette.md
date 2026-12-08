@@ -24,6 +24,7 @@ Rücken blaugrün, Kopf und Flügel schieferblau, Bauch ocker.
 | pitch-black | ochre       | 6.0  | Text auf Ocker-Flächen |
 | blue-green  | snow        | 3.0  | **nur** Icons, Rahmen, Fokusring (≥ 3:1 für Bedienelemente), kein Fließtext |
 | ochre       | snow        | 2.8  | **nur** Flächen und Punkte, immer mit zweitem Merkmal (z. B. fett) |
+| `--attention-text` (Ocker 60 % + pitch-black) | snow | 5.8 | Hinweis-Text im hellen Modus („Braucht dich", „Fällig"); im dunklen Modus reines Ocker |
 
 Mailinhalte werden auf reinem Weiß (`#ffffff`) angezeigt, da sie dafür gestaltet sind.
 

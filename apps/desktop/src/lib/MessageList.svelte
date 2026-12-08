@@ -219,15 +219,13 @@
     <p class="empty">Hier ist nichts. Herrlich ruhig.</p>
   {/if}
 
-  <ul bind:this={listEl} class:chat-list={chatMode} role="listbox" aria-label={title}>
+  <ul bind:this={listEl} class:chat-list={chatMode} aria-label={title}>
     {#if chatMode}
       {#each messages as m (m.id)}
         {@const unread = !isSeen(m)}
         {@const isOutgoing = m.folder_role === 'sent'}
         {@const logo = (void logoVersion, !isOutgoing && m.header.dmarc_pass ? getBrandLogo(m.header.from_addr) : null)}
         <li
-          role="option"
-          aria-selected={m.id === selectedId}
           data-id={m.id}
           class:selected={m.id === selectedId}
           class:unread
@@ -235,8 +233,12 @@
           class:chat-in={!isOutgoing}
           class:chat-out={isOutgoing}
         >
-          <button class:has-brand={!!logo} onclick={() => onselect(m.id)}>
-            <span class="dot" aria-label={unread ? 'ungelesen' : undefined}></span>
+          <button
+            class:has-brand={!!logo}
+            aria-current={m.id === selectedId ? 'true' : undefined}
+            onclick={() => onselect(m.id)}
+          >
+            <span class="dot" aria-hidden="true"></span>{#if unread}<span class="sr-only">Ungelesen: </span>{/if}
             {#if logo}
               <span class="brand" style:background={logo.bg ?? undefined} aria-hidden="true">
                 <img
@@ -274,15 +276,17 @@
         {#if !group.isThread}
           {@const unread = !isSeen(m)}
           <li
-            role="option"
-            aria-selected={m.id === selectedId}
             data-id={m.id}
             class:selected={m.id === selectedId}
             class:unread
             class:case-highlighted={isHighlighted}
           >
-            <button class:has-brand={!!logo} onclick={() => onselect(m.id)}>
-              <span class="dot" aria-label={unread ? 'ungelesen' : undefined}></span>
+            <button
+            class:has-brand={!!logo}
+            aria-current={m.id === selectedId ? 'true' : undefined}
+            onclick={() => onselect(m.id)}
+          >
+              <span class="dot" aria-hidden="true"></span>{#if unread}<span class="sr-only">Ungelesen: </span>{/if}
               {#if logo}
                 <span class="brand" style:background={logo.bg ?? undefined} aria-hidden="true">
                   <img
@@ -325,7 +329,7 @@
               aria-expanded={isExpanded}
               title={isExpanded ? 'Unterhaltung zuklappen' : 'Unterhaltung aufklappen'}
             >
-              <span class="dot" aria-label={group.hasUnread ? 'ungelesen' : undefined}></span>
+              <span class="dot" aria-hidden="true"></span>{#if group.hasUnread}<span class="sr-only">Ungelesen: </span>{/if}
               <span class="thread-chevron" class:rotated={isExpanded} aria-hidden="true">
                 <Icon name="chevronRight" size={13} />
               </span>
@@ -371,11 +375,12 @@
                     class:out={isOutgoing}
                     class:selected={item.id === selectedId}
                     class:unread={itemUnread}
+                    aria-current={item.id === selectedId ? 'true' : undefined}
                     onclick={() => onselect(item.id)}
                   >
                     <div class="thread-msg-top">
                       <span class="thread-msg-sender">
-                        {#if itemUnread}<span class="inline-dot" aria-label="ungelesen"></span>{/if}
+                        {#if itemUnread}<span class="inline-dot" aria-hidden="true"></span><span class="sr-only">Ungelesen: </span>{/if}
                         {isOutgoing ? 'Du · Gesendet' : (item.header.from_name ?? item.header.from_addr ?? 'Unbekannt')}
                       </span>
                       <time>
@@ -535,7 +540,7 @@
     white-space: nowrap;
   }
   .flag {
-    color: var(--ochre);
+    color: var(--attention-text);
     margin-right: 2px;
     vertical-align: -1px;
   }

@@ -744,7 +744,7 @@
     color: var(--accent-text);
   }
   .action.on :global(svg) {
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .head {
     padding: 8px 28px 12px;
@@ -980,7 +980,7 @@
     align-items: center;
   }
   .warn-box h2 :global(svg) {
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .warn-box p {
     margin: 6px 0;
@@ -1023,7 +1023,7 @@
   }
   .phish-head :global(svg) {
     flex: none;
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .phish-reasons {
     margin: 8px 0 6px;
@@ -1045,7 +1045,7 @@
   }
   .phish-note :global(svg) {
     flex: none;
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .phish-note span {
     flex: 1 1 220px;
