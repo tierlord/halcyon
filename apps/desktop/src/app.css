@@ -21,7 +21,9 @@
   --highlight: var(--blue-green);
   --selection: color-mix(in srgb, var(--blue-green) 20%, var(--snow));
   --hover: color-mix(in srgb, var(--blue-slate) 11%, var(--snow));
-  --unread: var(--ochre);
+  /* Unread is not urgent: many mails stay unopened on purpose. A quiet dot
+     plus bold text; ochre stays for what really waits for you. */
+  --unread: var(--text-muted);
   --sync-glow: color-mix(in srgb, var(--blue-green) 32%, transparent);
   --danger: #b3261e;
   --wash-mix: 48%;
