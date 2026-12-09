@@ -37,7 +37,7 @@
     ondeletemails,
   }: {
     model: TodayModel
-    /** The pending "Von Heute genommen · Rückgängig" bar; null when nothing can be undone. */
+    /** The pending "Ausgeblendet · Rückgängig" bar; null when nothing can be undone. */
     undo?: { label: string } | null
     /** Key of the expanded "Für dich" card; owned by the parent so it survives the full view. */
     expandedKey?: string | null
@@ -317,7 +317,7 @@
 
 {#snippet dismissButton(d: Dismissal)}
   <!-- Only leaves "Heute"; the mail itself stays where it is. -->
-  <button type="button" class="dismiss" aria-label="Von Heute nehmen" title="Von Heute nehmen, die Mail bleibt" onclick={() => ondismiss(d)}>
+  <button type="button" class="dismiss" aria-label="Ausblenden" title="Ausblenden, die Mail bleibt erhalten" onclick={() => ondismiss(d)}>
     <Icon name="x" size={15} />
   </button>
 {/snippet}
@@ -573,8 +573,8 @@
                   <button
                     type="button"
                     class="dismiss"
-                    aria-label="Von Heute nehmen"
-                    title="Von Heute nehmen, die Mail bleibt"
+                    aria-label="Ausblenden"
+                    title="Ausblenden, die Mail bleibt erhalten"
                     onclick={() => dismissCard(item)}
                   >
                     <Icon name="x" size={15} />

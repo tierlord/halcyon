@@ -964,7 +964,7 @@
     turnMap = next
   }
 
-  function dismissFromToday(d: Dismissal, label = 'Von Heute genommen') {
+  function dismissFromToday(d: Dismissal, label = 'Ausgeblendet') {
     if (d.kind === 'case') {
       void changeCaseStatus(d.caseId, 'done')
       offerUndo({ label, undo: () => void changeCaseStatus(d.caseId, d.previous) })
