@@ -49,3 +49,24 @@ pub fn delete(email: &str, kind: SecretKind) -> Result<()> {
         Err(e) => Err(Error::Secret(e.to_string())),
     }
 }
+
+/// The key of the local database, one entry per database file.
+fn database_entry(db: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(SERVICE, &format!("database:{db}"))
+        .map_err(|e| Error::Secret(e.to_string()))
+}
+
+pub fn store_database_key(db: &str, key: &str) -> Result<()> {
+    database_entry(db)?
+        .set_password(key)
+        .map_err(|e| Error::Secret(e.to_string()))
+}
+
+/// Returns `None` if no key is stored for this database.
+pub fn load_database_key(db: &str) -> Result<Option<String>> {
+    match database_entry(db)?.get_password() {
+        Ok(s) => Ok(Some(s)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(Error::Secret(e.to_string())),
+    }
+}

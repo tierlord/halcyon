@@ -2,11 +2,12 @@
 
 ## Muss vor der Veröffentlichung
 
-- [ ] **Datenbank verschlüsseln** (SQLCipher über `rusqlite` mit
-      `bundled-sqlcipher`). Schlüssel zufällig erzeugen und im
-      System-Schlüsselbund ablegen; optional Passphrase des Nutzers.
-      Migration bestehender unverschlüsselter Datenbanken (`sqlcipher_export`).
-      Gilt auch für später gespeicherte Mailtexte und Anhänge im Dateisystem.
+- [x] **Datenbank verschlüsseln** (SQLCipher über `rusqlite` mit
+      `bundled-sqlcipher-vendored-openssl`, `crates/halcyon-core/src/dbkey.rs`).
+      Zufälliger Schlüssel pro Datenbankdatei im System-Schlüsselbund;
+      bestehende unverschlüsselte Datenbanken werden beim ersten Öffnen mit
+      `sqlcipher_export` umgestellt. Offen: optionale Passphrase des Nutzers
+      (z. B. für Rechner ohne Schlüsselbund).
 - [ ] OAuth2 für Gmail und Microsoft (keine gespeicherten Passwörter mehr)
 - [ ] Flag-Änderungen und Löschungen synchronisieren (CONDSTORE/QRESYNC,
       Fallback: Flag-Scan)

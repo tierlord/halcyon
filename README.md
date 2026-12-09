@@ -124,7 +124,10 @@ Teilen geeignet):
 | `halcyon invoices` | die Rechnungsliste |
 
 Passwörter liegen im System-Schlüsselbund (Secret Service), nie in der
-Datenbank. Die Datenbank liegt unter `~/.local/share/halcyon/halcyon.db`
+Datenbank. Die Datenbank ist mit SQLCipher verschlüsselt; ihr zufälliger
+Schlüssel liegt ebenfalls im Schlüsselbund. Eine ältere, unverschlüsselte
+Datenbank wird beim ersten Öffnen umgestellt. Die Datenbank liegt unter
+`~/.local/share/halcyon/halcyon.db`
 (`--db` oder `HALCYON_DB` zum Überschreiben). Mehr Log-Ausgabe mit
 `HALCYON_LOG=debug`.
 
@@ -166,7 +169,7 @@ Die ausführliche Planung steht in [ROADMAP.md](ROADMAP.md).
 - [ ] OAuth2 (Gmail, Microsoft)
 - [x] Entwürfe: lokal gesichert und als Kopie im Entwürfe-Ordner
 - [ ] Anhänge senden, Signaturen
-- [ ] Verschlüsselte Datenbank
+- [x] Verschlüsselte Datenbank (SQLCipher, Schlüssel im Schlüsselbund)
 - [ ] Fertige Pakete für Linux (z. B. Flatpak, AppImage)
 - [ ] Windows
 - [ ] Mobil: Oberfläche für Touch und schmale Bildschirme (Wischen statt Ziehen, eine Spalte), danach Android

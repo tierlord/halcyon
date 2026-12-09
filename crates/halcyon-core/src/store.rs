@@ -878,10 +878,33 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opens (or creates) the encrypted database, with its key from the
+    /// keychain; see [`crate::dbkey`].
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let key = crate::dbkey::key_for(path)?;
+        Self::open_with_key(path, &key)
+    }
+
+    /// Opens the database with a known key. An unencrypted file from before
+    /// encryption is converted first.
+    pub fn open_with_key(path: &Path, key: &crate::dbkey::DbKey) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if crate::dbkey::file_state(path)? == crate::dbkey::FileState::Plain {
+            crate::dbkey::encrypt_in_place(path, key)?;
+        }
+        let conn = Connection::open(path)?;
+        crate::dbkey::unlock(&conn, key)?;
+        Self::init(conn)
+    }
+
+    /// An unencrypted file, the way versions before encryption made it.
+    #[cfg(test)]
+    pub(crate) fn open_unencrypted_for_tests(path: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?)
     }
 

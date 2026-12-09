@@ -16,9 +16,15 @@
     <dd><code>{failure.error}</code></dd>
   </dl>
   <p class="hint">
-    Häufige Ursachen: Der Ordner ist schreibgeschützt, die Festplatte ist voll, oder eine zweite
-    Halcyon-Instanz hält die Datei. Einen anderen Ort kannst du mit der Umgebungsvariable
-    <code>HALCYON_DB</code> wählen. Danach Halcyon neu starten.
+    Häufige Ursachen: Der Schlüsselbund des Systems ist gesperrt oder läuft nicht (die Datenbank ist
+    verschlüsselt, ihr Schlüssel liegt dort), der Ordner ist schreibgeschützt oder die Festplatte ist
+    voll. Danach Halcyon neu starten.
+  </p>
+  <p class="hint">
+    Fehlt der Schlüssel ganz, lässt sich die Datei nicht mehr lesen. Die Mails liegen weiter auf dem
+    Server: Verschiebe die Datei an einen anderen Ort, dann legt Halcyon eine neue an, und du
+    richtest deine Konten neu ein. Einen anderen Speicherort wählst du mit der Umgebungsvariable
+    <code>HALCYON_DB</code>.
   </p>
 </main>
 
