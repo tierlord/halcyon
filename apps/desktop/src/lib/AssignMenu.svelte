@@ -45,7 +45,9 @@
         },
       })),
       { label: 'Neues Bündel …', separated: true, action: () => button && onchoose(null, button) },
-      { label: 'Löschen', danger: true, separated: true, action: () => button && onchoose(DELETE, button) },
+      // Not a place the mail belongs to, so it sits apart at the end and says
+      // where the mail really goes: the trash, with an undo bar.
+      { label: 'In den Papierkorb', danger: true, separated: true, action: () => button && onchoose(DELETE, button) },
     ]
   })
 </script>
