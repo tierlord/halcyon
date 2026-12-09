@@ -6,6 +6,7 @@
   import { initials, longDate } from './format'
   import { isAppDark } from './theme.svelte'
   import { checkLink, holdsBack, ISSUE_TEXT, isStrong, type LinkIssue } from './phishing'
+  import { shortcutsEnabled } from './shortcuts.svelte'
   import { isFlagged, isSeen, type MaskedPreview, type MessageSummary, type MessageView } from './types'
 
   let {
@@ -676,7 +677,14 @@
     <div class="nothing">
       <img src="/halcyon.svg" alt="" width="72" height="72" />
       <p>Wähle eine Nachricht aus.</p>
-      <p class="keys"><kbd>↑</kbd> <kbd>↓</kbd> blättern · <kbd>/</kbd> suchen</p>
+      <p class="keys">
+        <kbd>↑</kbd> <kbd>↓</kbd> blättern ·
+        {#if shortcutsEnabled()}
+          <kbd>/</kbd> suchen · <kbd>?</kbd> alle Kürzel
+        {:else}
+          <kbd>Strg</kbd>+<kbd>K</kbd> suchen
+        {/if}
+      </p>
     </div>
   {/if}
 </article>

@@ -1029,9 +1029,14 @@
     transform: scale(0.98);
   }
   .btn.primary {
-    /* light: logo colour; dark: the vivid accent with a pitch-black label */
-    background: color-mix(in srgb, var(--brand-d, var(--accent-fill)) var(--dark-share), var(--brand-btn, var(--accent-fill)));
-    color: color-mix(in srgb, var(--pitch-black) var(--dark-share), var(--brand-on, var(--on-accent-fill)));
+    /* light: logo colour; dark: a muted brand pill with snow text, because a
+       vivid fill is the loudest thing on a dark screen */
+    background: color-mix(
+      in srgb,
+      color-mix(in srgb, var(--brand-d, var(--accent-fill)) 30%, var(--card-surface)) var(--dark-share),
+      var(--brand-btn, var(--accent-fill))
+    );
+    color: color-mix(in srgb, var(--text) var(--dark-share), var(--brand-on, var(--on-accent-fill)));
   }
   .btn.primary:hover {
     filter: brightness(1.08);

@@ -3,7 +3,7 @@
 // optional logo sampling at the bottom.
 //
 // The constants below mirror the tokens in app.css (--card-surface, --text,
-// --brand-mix per theme; dark: 42% at the start of the gradient). The contrast guard needs the real numbers, so keep
+// --brand-mix per theme; dark: 20% at the start of the gradient). The contrast guard needs the real numbers, so keep
 // them in sync when the tokens change (design/palette.md, "Karten").
 
 type RGB = [number, number, number]
@@ -27,7 +27,8 @@ const LIGHT: ThemeSpec = {
 }
 
 /** Dark cards start at this share of the (darkened) brand colour: --brand-mix in dark. */
-const DARK_MIX = 0.42
+const DARK_MIX = 0.2
+const DARK_TINT_SAT = 0.5
 const DARK: ThemeSpec = {
   // --card-surface (dark) = blue-slate 22% over (snow 6% over pitch-black)
   surface: mixRgb(BLUE_SLATE, mixRgb(SNOW, PITCH_BLACK, 0.06), 0.22),
@@ -161,18 +162,20 @@ export function tintStrength(brand: RGB, start = 1): number {
 }
 
 /**
- * Dark theme: a saturated version of the brand hue that is as light as the
+ * Dark theme: a moderately saturated version of the brand hue, as light as the
  * contrast guard allows at the strongest point of the gradient (DARK_MIX), so
- * snow-coloured text stays >= 4.5:1 (body and soft) while the card still reads
- * as clearly coloured. Per hue, because blue tolerates far more lightness
+ * snow-coloured text stays >= 4.5:1 (body and soft) while the card still carries
+ * a hint of the sender. Per hue, because blue tolerates far more lightness
  * than yellow-green.
  */
 export function darkTint(hue: number): RGB {
+  // Moderate saturation: at night a vivid wash reads as an alert, and
+  // Halcyon's cards are meant to stay calm (design/palette.md).
   for (let l = 0.52; l >= 0.16; l -= 0.02) {
-    const c = fromHsl(hue, 0.82, l)
+    const c = fromHsl(hue, DARK_TINT_SAT, l)
     if (readable(c, DARK, 1)) return c
   }
-  return fromHsl(hue, 0.82, 0.16)
+  return fromHsl(hue, DARK_TINT_SAT, 0.16)
 }
 
 /**
