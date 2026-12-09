@@ -8,12 +8,18 @@
       bestehende unverschlüsselte Datenbanken werden beim ersten Öffnen mit
       `sqlcipher_export` umgestellt. Offen: optionale Passphrase des Nutzers
       (z. B. für Rechner ohne Schlüsselbund).
-- [ ] OAuth2 für Gmail und Microsoft (keine gespeicherten Passwörter mehr)
+- [x] OAuth2 für Gmail und Microsoft (`crates/halcyon-core/src/oauth.rs`):
+      Anmeldung im Browser mit Loopback-Redirect und PKCE, Refresh-Token im
+      Schlüsselbund, XOAUTH2 für IMAP und SMTP. Offen: eigene
+      App-Registrierungen bei Google und Microsoft; ohne Client-ID bietet
+      der Kontodialog nur das Passwort an.
 - [ ] Flag-Änderungen und Löschungen synchronisieren (CONDSTORE/QRESYNC,
       Fallback: Flag-Scan)
 - [ ] Ordnernamen in modifiziertem UTF-7 korrekt dekodieren (RFC 3501 5.1.3)
 - [ ] HTML-Mails sicher anzeigen (abgeschottetes iframe, externe Inhalte
       standardmäßig blockiert)
+- [x] Linux-Pakete (.deb und AppImage) über `.github/workflows/release.yml`
+      bei jedem `v*`-Tag als Release-Entwurf. Offen: Flatpak, Signatur.
 - [ ] Namensprüfung „Halcyon" (GitHub, crates.io, Paketquellen, Domain)
 - [ ] Lizenz final festlegen (derzeit GPL-3.0-or-later)
 
