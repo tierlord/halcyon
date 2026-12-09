@@ -45,6 +45,10 @@
   // the settings no longer matches it, which hides the password field again.
   let checkedServer: ServerConfig | null = $state(null)
   let saving = $state(false)
+  // Sign-in at a provider (Google, Microsoft) instead of a password.
+  let provider: { id: string; name: string; available: boolean } | null = $state(null)
+  let signedIn = $state(false)
+  let signingIn = $state(false)
   let statusKind: 'idle' | 'ok' | 'warn' | 'err' = $state('idle')
   let statusText = $state('')
 
@@ -54,6 +58,43 @@
   const serverChanged = $derived(
     !isNew && originalImap !== null && !sameServer(originalImap, effectiveImap()),
   )
+  // The account signs in at its provider: freshly, or as it was saved.
+  const usesOAuth = $derived(signedIn || (imap.auth === 'oauth2' && !isNew && !serverChanged))
+  const needsPassword = $derived(!usesOAuth && password === '' && (isNew || serverChanged))
+
+  $effect(() => {
+    if (!serverOk) {
+      provider = null
+      return
+    }
+    const server = effectiveImap()
+    api
+      .oauthProvider(server)
+      .then((p) => {
+        if (sameServer(server, effectiveImap())) provider = p
+      })
+      .catch(() => (provider = null))
+  })
+
+  async function signInWithProvider() {
+    if (!provider) return
+    signingIn = true
+    statusKind = 'idle'
+    statusText = `Im Browser bei ${provider.name} anmelden …`
+    try {
+      await api.oauthSignIn(email.trim(), effectiveImap())
+      signedIn = true
+      password = ''
+      statusKind = 'ok'
+      statusText = `Bei ${provider.name} angemeldet. Jetzt das Konto speichern.`
+    } catch (err) {
+      statusKind = 'err'
+      statusText = String(err)
+    } finally {
+      signingIn = false
+    }
+  }
+
   const emailValid = $derived(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()))
 
   function defaultServer(port: number): ServerConfig {
@@ -127,6 +168,7 @@
     email = ''
     displayName = ''
     password = ''
+    signedIn = false
     imap = defaultServer(993)
     useSmtp = false
     smtp = defaultServer(465)
@@ -146,6 +188,7 @@
     email = acc.email
     displayName = acc.display_name ?? ''
     password = ''
+    signedIn = false
     imap = { ...acc.imap }
     // The account's current server is known to work.
     checkedServer = { ...acc.imap }
@@ -283,16 +326,18 @@
   async function submit(e: SubmitEvent) {
     e.preventDefault()
     if (!emailValid || !serverOk) return
-    if (password === '' && (isNew || serverChanged)) return
+    if (needsPassword) return
     saving = true
     statusKind = 'idle'
-    statusText = password ? 'Prüfe Anmeldung und speichere Konto …' : 'Speichere Konto …'
+    statusText =
+      password || usesOAuth ? 'Prüfe Anmeldung und speichere Konto …' : 'Speichere Konto …'
 
+    const oauth = usesOAuth
     const payload: Account = {
       id: editingId,
       email: email.trim(),
       display_name: displayName.trim() || null,
-      imap: effectiveImap(),
+      imap: { ...effectiveImap(), auth: oauth ? 'oauth2' : 'password' },
       smtp:
         useSmtp && smtp.host.trim()
           ? {
@@ -305,7 +350,13 @@
     }
 
     try {
-      await api.saveAccount(payload, password || null)
+      if (payload.smtp) {
+        // The outgoing server signs in the same way when it belongs to the
+        // same provider; another one keeps its password.
+        const smtpProvider = oauth ? await api.oauthProvider(payload.smtp) : null
+        payload.smtp.auth = smtpProvider && smtpProvider.id === provider?.id ? 'oauth2' : 'password'
+      }
+      await api.saveAccount(payload, oauth ? null : password || null)
       await loadAccounts()
       await onchanged()
       mode = 'list'
@@ -629,21 +680,51 @@
 
         {#if serverOk}
           <div class="password-step">
-            <label class="field">
-              <span>
-                Passwort für <strong>{effectiveImap().username}</strong> auf
-                <strong>{effectiveImap().host}</strong>
-              </span>
-              <input
-                type="password"
-                bind:value={password}
-                placeholder={isNew || serverChanged
-                  ? 'Passwort oder App-Passwort'
-                  : 'Leer lassen, um das gespeicherte Passwort zu behalten'}
-                required={isNew || serverChanged}
-                autocomplete="current-password"
-              />
-            </label>
+            {#if provider}
+              <div class="oauth">
+                {#if usesOAuth}
+                  <p class="small">
+                    Angemeldet über <strong>{provider.name}</strong>. Halcyon kennt dein Passwort
+                    nicht.
+                  </p>
+                {:else if provider.available}
+                  <button
+                    type="button"
+                    class="btn"
+                    onclick={signInWithProvider}
+                    disabled={signingIn || saving}
+                  >
+                    {signingIn ? 'Warte auf den Browser …' : `Mit ${provider.name} anmelden`}
+                  </button>
+                  <p class="muted small">
+                    Öffnet die Anmeldeseite von {provider.name} im Browser. Alternativ unten ein
+                    App-Passwort eingeben.
+                  </p>
+                {:else}
+                  <p class="muted small">
+                    Die Anmeldung über {provider.name} ist in diesem Build nicht eingerichtet. Bitte
+                    ein App-Passwort verwenden.
+                  </p>
+                {/if}
+              </div>
+            {/if}
+            {#if !usesOAuth}
+              <label class="field">
+                <span>
+                  Passwort für <strong>{effectiveImap().username}</strong> auf
+                  <strong>{effectiveImap().host}</strong>
+                </span>
+                <input
+                  type="password"
+                  bind:value={password}
+                  placeholder={isNew || serverChanged
+                    ? 'Passwort oder App-Passwort'
+                    : 'Leer lassen, um das gespeicherte Passwort zu behalten'}
+                  required={isNew || serverChanged}
+                  autocomplete="current-password"
+                />
+              </label>
+            {/if}
           </div>
         {:else if emailValid && imap.host.trim() && !discovering}
           <p class="muted small step-hint">
@@ -674,7 +755,8 @@
               !serverOk ||
               saving ||
               discovering ||
-              (password === '' && (isNew || serverChanged))}
+              signingIn ||
+              needsPassword}
           >
             {#if saving}
               Melde an …
@@ -697,6 +779,15 @@
     border-radius: var(--radius);
     background: color-mix(in srgb, var(--blue-green) 10%, transparent);
     border: 1px solid color-mix(in srgb, var(--blue-green) 40%, transparent);
+  }
+  .oauth {
+    display: grid;
+    gap: 0.35rem;
+    justify-items: start;
+    margin-bottom: 0.75rem;
+  }
+  .oauth p {
+    margin: 0;
   }
   .password-step strong {
     font-weight: 650;

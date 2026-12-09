@@ -17,6 +17,7 @@
     hasJunk = false,
     onjunk,
     onacknowledge,
+    oneditdraft,
     embedded = false,
   }: {
     message: MessageSummary | null
@@ -29,6 +30,8 @@
     onjunk?: (m: MessageSummary) => void
     /** "Ich kenne den Absender" (or taking it back); a local note only. */
     onacknowledge?: (m: MessageSummary, on: boolean) => void
+    /** Continue a mail from the drafts folder in the editor. */
+    oneditdraft?: (m: MessageSummary) => void
     /** Inside another card (Heute): no pane chrome, compact toolbar, scrolls within its own max height. */
     embedded?: boolean
   } = $props()
@@ -289,6 +292,12 @@
   {#if message}
     {@const h = message.header}
     <div class="actions" class:stuck role="toolbar" aria-label="Aktionen">
+      {#if message.folder_role === 'drafts' && oneditdraft}
+        <button type="button" class="action" onclick={() => oneditdraft(message)}>
+          <Icon name="pencil" size={16} />
+          <span>Weiter bearbeiten</span>
+        </button>
+      {/if}
       <button type="button" class="action" onclick={() => onreply(message, 'reply')} title="Antworten (R)">
         <Icon name="reply" size={16} />
         <span>Antworten</span>
@@ -735,7 +744,7 @@
     color: var(--accent-text);
   }
   .action.on :global(svg) {
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .head {
     padding: 8px 28px 12px;
@@ -971,7 +980,7 @@
     align-items: center;
   }
   .warn-box h2 :global(svg) {
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .warn-box p {
     margin: 6px 0;
@@ -1014,7 +1023,7 @@
   }
   .phish-head :global(svg) {
     flex: none;
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .phish-reasons {
     margin: 8px 0 6px;
@@ -1036,7 +1045,7 @@
   }
   .phish-note :global(svg) {
     flex: none;
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .phish-note span {
     flex: 1 1 220px;

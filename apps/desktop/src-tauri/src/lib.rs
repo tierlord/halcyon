@@ -3,7 +3,13 @@
 //! Commands are thin wrappers around `halcyon-core`. Queries share one
 //! database connection; a sync opens its own, which SQLite's WAL mode lets
 //! run alongside the UI's reads.
+//!
+//! Tauri runs commands without `async` on the main thread, where they hold
+//! up the window while they wait for the database lock or read many rows.
+//! Queries that can take a moment (lists, search, cases, invoices) are
+//! therefore `async`; quick single-row writes stay plain.
 
+mod drafts;
 mod outbox;
 mod watch;
 
@@ -24,6 +30,7 @@ use halcyon_core::linker;
 use halcyon_core::model::{
     Account, AccountKind, AuthMethod, FolderRole, MessageSummary, ServerConfig,
 };
+use halcyon_core::oauth;
 use halcyon_core::secrets::{self, SecretKind};
 use halcyon_core::store::{CachedLogo, Store};
 use halcyon_core::sync::{self, SyncEvent};
@@ -42,6 +49,7 @@ struct AppState {
     flush_again: AtomicBool,
     watchers: watch::Watchers,
     outbox: outbox::Outbox,
+    drafts: drafts::DraftSync,
     logo_semaphore: tokio::sync::Semaphore,
     /// The case linker is running …
     linking: AtomicBool,
@@ -166,7 +174,7 @@ fn folder_sort_key(folder: &FolderInfo) -> (u8, String) {
 }
 
 #[tauri::command]
-fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
+async fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
     let store = state.store.lock().map_err(err)?;
     let unread_by_folder = store.unread_counts_by_folder().map_err(err)?;
     let accounts = store
@@ -215,7 +223,7 @@ fn overview(state: State<'_, AppState>) -> CmdResult<Overview> {
 }
 
 #[tauri::command]
-fn messages(
+async fn messages(
     state: State<'_, AppState>,
     account_id: Option<i64>,
     role: Option<String>,
@@ -231,7 +239,7 @@ fn messages(
 
 /// Inbox mail since a time, for the window "Heute" shows (see `Store::inbox_since`).
 #[tauri::command]
-fn inbox_since(state: State<'_, AppState>, since: i64) -> CmdResult<Vec<MessageSummary>> {
+async fn inbox_since(state: State<'_, AppState>, since: i64) -> CmdResult<Vec<MessageSummary>> {
     state
         .store
         .lock()
@@ -241,7 +249,7 @@ fn inbox_since(state: State<'_, AppState>, since: i64) -> CmdResult<Vec<MessageS
 }
 
 #[tauri::command]
-fn search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<MessageSummary>> {
+async fn search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<MessageSummary>> {
     state
         .store
         .lock()
@@ -343,6 +351,29 @@ fn may_receive_password(
     }))
 }
 
+/// Whether the account's server signs in with OAuth, and whether this build
+/// can (has a client ID for the provider).
+#[tauri::command]
+fn oauth_provider(server: ServerConfig) -> Option<oauth::ProviderInfo> {
+    oauth::provider_info(&server)
+}
+
+/// Signs in at the provider in the system browser and keeps the refresh
+/// token. The account itself is saved afterwards with `save_account`.
+#[tauri::command]
+async fn oauth_sign_in(email: String, server: ServerConfig) -> CmdResult<()> {
+    let email = email.trim().to_string();
+    let provider = oauth::provider_for(&server.host)
+        .ok_or("Für diesen Server gibt es keine Anmeldung über den Anbieter.")?;
+    let tokens = oauth::sign_in(provider, &email, |url| {
+        tauri_plugin_opener::open_url(url, None::<&str>)
+            .map_err(|e| halcyon_core::Error::Other(e.to_string()))
+    })
+    .await
+    .map_err(err)?;
+    oauth::complete_sign_in(&email, &tokens).await.map_err(err)
+}
+
 /// Checks that the server is reachable, speaks IMAP and presents a valid TLS
 /// certificate for its name – without sending any credentials. Only servers
 /// that pass may receive the password afterwards.
@@ -401,7 +432,10 @@ async fn save_account(
             (None, Some(_)) => true,
             _ => false,
         };
-        if (imap_changed || smtp_changed) && pw.is_none() {
+        if (imap_changed || smtp_changed)
+            && pw.is_none()
+            && account.imap.auth == AuthMethod::Password
+        {
             return Err(
                 "Die Servereinstellungen wurden geändert. Bitte gib das Passwort erneut ein, \
                  damit es nicht ungeprüft an einen anderen Server geht."
@@ -438,6 +472,12 @@ async fn save_account(
         && account.imap.auth == AuthMethod::Password
     {
         imap::probe(&account.imap, &Credentials::Password(pw.clone()))
+            .await
+            .map_err(err)?;
+    } else if account.imap.auth == AuthMethod::OAuth2 {
+        // Signed in just before (`oauth_sign_in`); the token must work here.
+        let token = oauth::access_token(&account).await.map_err(err)?;
+        imap::probe(&account.imap, &Credentials::OAuth2(token))
             .await
             .map_err(err)?;
     } else if account.id == 0 {
@@ -497,9 +537,11 @@ async fn delete_account(app: AppHandle, state: State<'_, AppState>, id: i64) -> 
         acc.email
     };
 
+    oauth::forget(&email);
     tauri::async_runtime::spawn_blocking(move || -> halcyon_core::Result<()> {
         secrets::delete(&email, SecretKind::ImapPassword)?;
         secrets::delete(&email, SecretKind::SmtpPassword)?;
+        secrets::delete(&email, SecretKind::OAuthRefreshToken)?;
         Ok(())
     })
     .await
@@ -594,28 +636,8 @@ async fn run_sync(app: &AppHandle, db_path: &std::path::Path) -> usize {
         emit(SyncUpdate::Account {
             email: email.clone(),
         });
-        // The keychain call blocks on D-Bus.
-        let lookup_email = email.clone();
-        let password = tauri::async_runtime::spawn_blocking(move || {
-            secrets::load(&lookup_email, SecretKind::ImapPassword)
-        })
-        .await;
-        let password = match password {
-            Ok(Ok(Some(p))) => p,
-            Ok(Ok(None)) => {
-                emit(SyncUpdate::Failed {
-                    email,
-                    error: "Kein Passwort im Schlüsselbund".into(),
-                });
-                continue;
-            }
-            Ok(Err(e)) => {
-                emit(SyncUpdate::Failed {
-                    email,
-                    error: e.to_string(),
-                });
-                continue;
-            }
+        let credentials = match oauth::imap_credentials(&account).await {
+            Ok(c) => c,
             Err(e) => {
                 emit(SyncUpdate::Failed {
                     email,
@@ -624,38 +646,33 @@ async fn run_sync(app: &AppHandle, db_path: &std::path::Path) -> usize {
                 continue;
             }
         };
-        let result = sync::sync_account(
-            &mut store,
-            &account,
-            &Credentials::Password(password),
-            |event| match event {
-                SyncEvent::FolderStarted { path, new_messages } if new_messages > 0 => {
-                    emit(SyncUpdate::Folder {
-                        email: email.clone(),
-                        path: path.to_string(),
-                        done: 0,
-                        total: new_messages,
-                    })
-                }
-                SyncEvent::Progress { path, done, total } => emit(SyncUpdate::Folder {
+        let result = sync::sync_account(&mut store, &account, &credentials, |event| match event {
+            SyncEvent::FolderStarted { path, new_messages } if new_messages > 0 => {
+                emit(SyncUpdate::Folder {
                     email: email.clone(),
                     path: path.to_string(),
-                    done,
-                    total,
-                }),
-                SyncEvent::Bodies { path, done, total } => emit(SyncUpdate::Bodies {
-                    email: email.clone(),
-                    path: path.to_string(),
-                    done,
-                    total,
-                }),
-                SyncEvent::FolderFailed { path, error } => emit(SyncUpdate::Failed {
-                    email: email.clone(),
-                    error: format!("{path}: {error}"),
-                }),
-                _ => {}
-            },
-        )
+                    done: 0,
+                    total: new_messages,
+                })
+            }
+            SyncEvent::Progress { path, done, total } => emit(SyncUpdate::Folder {
+                email: email.clone(),
+                path: path.to_string(),
+                done,
+                total,
+            }),
+            SyncEvent::Bodies { path, done, total } => emit(SyncUpdate::Bodies {
+                email: email.clone(),
+                path: path.to_string(),
+                done,
+                total,
+            }),
+            SyncEvent::FolderFailed { path, error } => emit(SyncUpdate::Failed {
+                email: email.clone(),
+                error: format!("{path}: {error}"),
+            }),
+            _ => {}
+        })
         .await;
         match result {
             Ok(report) => total_new += report.new_messages,
@@ -696,17 +713,10 @@ async fn raw_message(state: &State<'_, AppState>, message_id: i64) -> CmdResult<
     }
     let message = message.ok_or("Nachricht nicht gefunden.")?;
     let account = account.ok_or("Konto nicht gefunden.")?;
-    let email = account.email.clone();
-    let password = tauri::async_runtime::spawn_blocking(move || {
-        secrets::load(&email, SecretKind::ImapPassword)
-    })
-    .await
-    .map_err(err)?
-    .map_err(err)?
-    .ok_or("Kein Passwort im Schlüsselbund.")?;
+    let credentials = oauth::imap_credentials(&account).await.map_err(err)?;
     let raw = sync::download_message(
         &account,
-        &Credentials::Password(password),
+        &credentials,
         &message.folder_path,
         message.header.uid,
     )
@@ -872,8 +882,10 @@ struct SendTicket {
 /// window unless [`cancel_send`] takes it back.
 #[tauri::command]
 fn send_message(
+    app: AppHandle,
     state: State<'_, AppState>,
     draft: halcyon_core::send::Draft,
+    draft_id: Option<i64>,
 ) -> CmdResult<SendTicket> {
     let store = state.store.lock().map_err(err)?;
     let account = store
@@ -899,7 +911,15 @@ fn send_message(
     let id = store
         .queue_outgoing(&draft, &built, send_after)
         .map_err(err)?;
+    // The draft has done its job; "Rückgängig" brings the text back as a
+    // new one.
+    if let Some(draft_id) = draft_id {
+        store.discard_draft(draft_id).map_err(err)?;
+    }
     drop(store);
+    if draft_id.is_some() {
+        drafts::schedule(&app);
+    }
     state.outbox.wake.notify_one();
     Ok(SendTicket { id, send_after })
 }
@@ -1182,18 +1202,15 @@ async fn run_flush(app: &AppHandle) {
         {
             continue;
         }
-        let email = account.email.clone();
-        let password = tauri::async_runtime::spawn_blocking(move || {
-            secrets::load(&email, SecretKind::ImapPassword)
-        })
-        .await;
-        let Ok(Ok(Some(password))) = password else {
-            report(&account.email, "kein Passwort im Schlüsselbund".into());
-            continue;
+        let credentials = match oauth::imap_credentials(&account).await {
+            Ok(c) => c,
+            Err(e) => {
+                report(&account.email, e.to_string());
+                continue;
+            }
         };
         let result = async {
-            let (mut session, caps) =
-                imap::login(&account.imap, &Credentials::Password(password)).await?;
+            let (mut session, caps) = imap::login(&account.imap, &credentials).await?;
             let sent = sync::flush_changes(&mut store, &mut session, &caps, account.id).await;
             let _ = session.logout().await;
             sent
@@ -1393,7 +1410,7 @@ pub(crate) fn schedule_link(app: &AppHandle) {
 }
 
 #[tauri::command]
-fn cases(state: State<'_, AppState>) -> CmdResult<Vec<CaseView>> {
+async fn cases(state: State<'_, AppState>) -> CmdResult<Vec<CaseView>> {
     state
         .store
         .lock()
@@ -1454,7 +1471,9 @@ fn record_interaction(
 }
 
 #[tauri::command]
-fn sources(state: State<'_, AppState>) -> CmdResult<Vec<halcyon_core::sources::SourceRecord>> {
+async fn sources(
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<halcyon_core::sources::SourceRecord>> {
     state
         .store
         .lock()
@@ -1522,13 +1541,13 @@ async fn remove_source(
 
 /// Invoices of a calendar year (local time), or all of them, newest first.
 #[tauri::command]
-fn invoices(state: State<'_, AppState>, year: Option<i32>) -> CmdResult<Vec<InvoiceRecord>> {
+async fn invoices(state: State<'_, AppState>, year: Option<i32>) -> CmdResult<Vec<InvoiceRecord>> {
     state.store.lock().map_err(err)?.invoices(year).map_err(err)
 }
 
 /// Years that have invoices, newest first.
 #[tauri::command]
-fn invoice_years(state: State<'_, AppState>) -> CmdResult<Vec<i32>> {
+async fn invoice_years(state: State<'_, AppState>) -> CmdResult<Vec<i32>> {
     state
         .store
         .lock()
@@ -1560,7 +1579,7 @@ fn set_invoice_kind(state: State<'_, AppState>, id: i64, kind: Option<String>) -
 }
 
 #[tauri::command]
-fn account_kinds(state: State<'_, AppState>) -> CmdResult<Vec<AccountKindInfo>> {
+async fn account_kinds(state: State<'_, AppState>) -> CmdResult<Vec<AccountKindInfo>> {
     state
         .store
         .lock()
@@ -1591,7 +1610,7 @@ fn download_dir() -> CmdResult<PathBuf> {
 /// shows it in the file manager, like [`save_attachment`]. The same file is
 /// reused when it is already there, so opening twice does not litter.
 #[tauri::command]
-fn open_invoice_file(state: State<'_, AppState>, id: i64) -> CmdResult<String> {
+async fn open_invoice_file(state: State<'_, AppState>, id: i64) -> CmdResult<String> {
     let file = state
         .store
         .lock()
@@ -1710,7 +1729,7 @@ fn remove_assignment(app: AppHandle, state: State<'_, AppState>, id: i64) -> Cmd
 }
 
 #[tauri::command]
-fn assignments(state: State<'_, AppState>) -> CmdResult<Vec<Assignment>> {
+async fn assignments(state: State<'_, AppState>) -> CmdResult<Vec<Assignment>> {
     state
         .store
         .lock()
@@ -1721,7 +1740,7 @@ fn assignments(state: State<'_, AppState>) -> CmdResult<Vec<Assignment>> {
 
 /// All bundles in display order, `other` last.
 #[tauri::command]
-fn bundles(state: State<'_, AppState>) -> CmdResult<Vec<Bundle>> {
+async fn bundles(state: State<'_, AppState>) -> CmdResult<Vec<Bundle>> {
     state.store.lock().map_err(err)?.bundles().map_err(err)
 }
 
@@ -1831,7 +1850,7 @@ struct MessageTurnInfo {
 }
 
 #[tauri::command]
-fn thread_turns(
+async fn thread_turns(
     state: State<'_, AppState>,
     message_ids: Vec<i64>,
 ) -> CmdResult<Vec<MessageTurnInfo>> {
@@ -1868,7 +1887,7 @@ fn thread_turns(
 
 /// Your own replies to the listed mail, so the list can show whole threads.
 #[tauri::command]
-fn sent_replies(
+async fn sent_replies(
     state: State<'_, AppState>,
     message_ids: Vec<String>,
 ) -> CmdResult<Vec<MessageSummary>> {
@@ -1883,7 +1902,10 @@ fn sent_replies(
 
 /// The mail of a case, wherever it is stored.
 #[tauri::command]
-fn messages_by_ids(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<Vec<MessageSummary>> {
+async fn messages_by_ids(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> CmdResult<Vec<MessageSummary>> {
     let store = state.store.lock().map_err(err)?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids.into_iter().take(2_000) {
@@ -1892,6 +1914,22 @@ fn messages_by_ids(state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<Vec<M
         }
     }
     Ok(out)
+}
+
+/// Why Halcyon could not start, for the window that says so.
+#[derive(Clone, Serialize)]
+struct StartupFailure {
+    error: String,
+    path: String,
+}
+
+struct StartupState(Option<StartupFailure>);
+
+/// Asked first by the front end: `Some` means the database could not be
+/// opened, and the window shows that instead of the mail.
+#[tauri::command]
+fn startup_error(state: State<'_, StartupState>) -> Option<StartupFailure> {
+    state.0.clone()
 }
 
 fn default_db_path() -> PathBuf {
@@ -1913,33 +1951,56 @@ pub fn run() {
         .init();
 
     let db_path = default_db_path();
-    let store = Store::open(&db_path).expect("could not open the Halcyon database");
+    // Without its database Halcyon cannot work, but it still opens a window
+    // that says what went wrong instead of vanishing (see `startup_error`).
+    let mut builder = tauri::Builder::default();
+    let failure = match Store::open(&db_path) {
+        Ok(store) => {
+            builder = builder.manage(AppState {
+                db_path: db_path.clone(),
+                store: Mutex::new(store),
+                syncing: AtomicBool::new(false),
+                flushing: AtomicBool::new(false),
+                flush_again: AtomicBool::new(false),
+                watchers: watch::Watchers::default(),
+                outbox: outbox::Outbox::default(),
+                drafts: drafts::DraftSync::default(),
+                logo_semaphore: tokio::sync::Semaphore::new(4),
+                linking: AtomicBool::new(false),
+                link_again: AtomicBool::new(false),
+                verified_servers: Mutex::new(HashMap::new()),
+            });
+            None
+        }
+        Err(e) => {
+            tracing::error!(error = %e, path = %db_path.display(), "cannot open the database");
+            Some(StartupFailure {
+                error: e.to_string(),
+                path: db_path.display().to_string(),
+            })
+        }
+    };
 
-    tauri::Builder::default()
-        .manage(AppState {
-            db_path,
-            store: Mutex::new(store),
-            syncing: AtomicBool::new(false),
-            flushing: AtomicBool::new(false),
-            flush_again: AtomicBool::new(false),
-            watchers: watch::Watchers::default(),
-            outbox: outbox::Outbox::default(),
-            logo_semaphore: tokio::sync::Semaphore::new(4),
-            linking: AtomicBool::new(false),
-            link_again: AtomicBool::new(false),
-            verified_servers: Mutex::new(HashMap::new()),
-        })
+    builder
+        .manage(StartupState(failure))
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            if app.try_state::<AppState>().is_none() {
+                return Ok(());
+            }
             // Live mail from the start: watchers per account and one full
             // sync to catch up on what arrived while the app was closed.
             watch::restart(app.handle());
             outbox::start(app.handle());
+            drafts::schedule(app.handle());
             schedule_link(app.handle());
             begin_sync(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            startup_error,
+            oauth_provider,
+            oauth_sign_in,
             overview,
             messages,
             search,
@@ -1988,6 +2049,10 @@ pub fn run() {
             restore_turn,
             mask_message_preview,
             messages_by_ids,
+            drafts::save_draft,
+            drafts::discard_draft,
+            drafts::drafts,
+            drafts::edit_server_draft,
             inbox_since,
             sent_replies,
             placements,

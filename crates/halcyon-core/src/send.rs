@@ -9,7 +9,7 @@
 use std::time::{Duration, SystemTime};
 
 use lettre::message::{Mailbox, header::ContentType};
-use lettre::transport::smtp::authentication::Credentials as SmtpCredentials;
+use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, Mechanism};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,38 @@ pub fn build(draft: &Draft, account: &Account, date: SystemTime) -> Result<Built
     if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
         return Err(Error::Other("no recipients".into()));
     }
+    build_unchecked(draft, account, date)
+}
+
+/// Builds the copy of an unfinished message for the drafts folder: no
+/// recipients needed, `Bcc` kept, and a fresh `Message-ID` every time, so
+/// the previous copy on the server can be told apart and removed.
+///
+/// Addresses the user has not finished typing are left out of the copy (they
+/// stay in the local draft): a half address must not keep a draft off the
+/// server.
+pub fn build_draft(
+    draft: &Draft,
+    account: &Account,
+    date: SystemTime,
+) -> Result<(Vec<u8>, String)> {
+    let complete = |list: &[Recipient]| -> Vec<Recipient> {
+        list.iter()
+            .filter(|r| mailbox(r).is_ok())
+            .cloned()
+            .collect()
+    };
+    let draft = Draft {
+        to: complete(&draft.to),
+        cc: complete(&draft.cc),
+        bcc: complete(&draft.bcc),
+        ..draft.clone()
+    };
+    let built = build_unchecked(&draft, account, date)?;
+    Ok((built.record, built.message_id))
+}
+
+fn build_unchecked(draft: &Draft, account: &Account, date: SystemTime) -> Result<Built> {
     let from = mailbox(&Recipient {
         name: account.display_name.clone(),
         address: account.email.clone(),
@@ -102,6 +134,17 @@ pub fn build(draft: &Draft, account: &Account, date: SystemTime) -> Result<Built
         if keep_bcc {
             b = b.keep_bcc();
         }
+        if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
+            // Only drafts get here. lettre insists on an envelope recipient;
+            // the envelope is never part of the stored bytes.
+            let placeholder: Address = "draft@halcyon.invalid"
+                .parse()
+                .map_err(|_| Error::Other("placeholder address".into()))?;
+            let envelope =
+                lettre::address::Envelope::new(Some(from.email.clone()), vec![placeholder])
+                    .map_err(|e| Error::Other(e.to_string()))?;
+            b = b.envelope(envelope);
+        }
         // Normalise line endings; SMTP needs CRLF, which lettre produces.
         b.body(draft.body.replace("\r\n", "\n"))
             .map_err(|e| Error::Other(e.to_string()))
@@ -136,7 +179,7 @@ fn random_token() -> String {
 
 fn transport(
     server: &ServerConfig,
-    password: Option<&str>,
+    credentials: Option<&Credentials>,
 ) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
     server.validate()?;
     let builder = match server.security {
@@ -150,11 +193,15 @@ fn transport(
     .map_err(|e| Error::Tls(e.to_string()))?
     .port(server.port)
     .timeout(Some(SMTP_TIMEOUT));
-    let builder = match password {
-        Some(pw) => builder.credentials(SmtpCredentials::new(
-            server.username.clone(),
-            pw.to_string(),
-        )),
+    let builder = match credentials {
+        Some(Credentials::Password(pw)) => {
+            builder.credentials(SmtpCredentials::new(server.username.clone(), pw.clone()))
+        }
+        // The access token takes the password's place; only XOAUTH2 may
+        // carry it (PLAIN would send it as a password).
+        Some(Credentials::OAuth2(token)) => builder
+            .credentials(SmtpCredentials::new(server.username.clone(), token.clone()))
+            .authentication(vec![Mechanism::Xoauth2]),
         None => builder,
     };
     Ok(builder.build())
@@ -185,11 +232,11 @@ pub struct DeliveryError {
 /// Hands the message to the SMTP server.
 pub async fn deliver(
     server: &ServerConfig,
-    password: &str,
+    credentials: &Credentials,
     built: &Built,
 ) -> std::result::Result<(), DeliveryError> {
     let fail = |message: String, permanent| DeliveryError { message, permanent };
-    let transport = transport(server, Some(password)).map_err(|e| fail(e.to_string(), true))?;
+    let transport = transport(server, Some(credentials)).map_err(|e| fail(e.to_string(), true))?;
     let from: Address = built
         .envelope_from
         .parse()
@@ -254,6 +301,49 @@ mod tests {
             name: name.map(str::to_string),
             address: address.into(),
         }
+    }
+
+    #[test]
+    fn builds_a_draft_without_recipients() {
+        let draft = Draft {
+            account_id: 1,
+            subject: "Halb fertig".into(),
+            body: "Erster Gedanke".into(),
+            ..Draft::default()
+        };
+        let (bytes, id) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Subject: Halb fertig"));
+        assert!(text.contains(&format!("Message-ID: <{id}>")));
+        assert!(!text.contains("halcyon.invalid"));
+        assert!(build(&draft, &account(), SystemTime::UNIX_EPOCH).is_err());
+    }
+
+    #[test]
+    fn half_typed_addresses_do_not_block_the_draft_copy() {
+        let draft = Draft {
+            account_id: 1,
+            to: vec![rcpt(None, "anna@example.org"), rcpt(None, "bern")],
+            ..Draft::default()
+        };
+        let (bytes, _) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("anna@example.org"));
+        assert!(!text.contains("bern"));
+    }
+
+    #[test]
+    fn every_draft_copy_gets_its_own_message_id() {
+        let draft = Draft {
+            account_id: 1,
+            to: vec![rcpt(None, "anna@example.org")],
+            bcc: vec![rcpt(None, "chef@example.org")],
+            ..Draft::default()
+        };
+        let (bytes, a) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let (_, b) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        assert_ne!(a, b);
+        assert!(String::from_utf8_lossy(&bytes).contains("chef@example.org"));
     }
 
     #[test]

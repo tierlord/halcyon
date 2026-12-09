@@ -641,6 +641,27 @@ CREATE TABLE phishing_acknowledged (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 "#,
+    // 24: drafts (see `drafts`). `draft` is the editor's state as JSON;
+    // `server_message_id` names the copy in the drafts folder, if any;
+    // `upload_pending` is set when the local state is newer than that copy
+    // and the user left the editor. `draft_removals` keeps server copies
+    // that are no longer wanted until the server confirms they are gone.
+    r#"
+CREATE TABLE drafts (
+    id                INTEGER PRIMARY KEY,
+    account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    draft             TEXT NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    server_message_id TEXT,
+    upload_pending    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE draft_removals (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+);
+"#,
 ];
 
 /// Result of looking up a domain in the persistent brand logo cache.
@@ -857,10 +878,33 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opens (or creates) the encrypted database, with its key from the
+    /// keychain; see [`crate::dbkey`].
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let key = crate::dbkey::key_for(path)?;
+        Self::open_with_key(path, &key)
+    }
+
+    /// Opens the database with a known key. An unencrypted file from before
+    /// encryption is converted first.
+    pub fn open_with_key(path: &Path, key: &crate::dbkey::DbKey) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if crate::dbkey::file_state(path)? == crate::dbkey::FileState::Plain {
+            crate::dbkey::encrypt_in_place(path, key)?;
+        }
+        let conn = Connection::open(path)?;
+        crate::dbkey::unlock(&conn, key)?;
+        Self::init(conn)
+    }
+
+    /// An unencrypted file, the way versions before encryption made it.
+    #[cfg(test)]
+    pub(crate) fn open_unencrypted_for_tests(path: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?)
     }
 

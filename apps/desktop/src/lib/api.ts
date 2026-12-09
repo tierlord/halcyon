@@ -19,6 +19,7 @@ import type {
   ServerConfig,
   SourceMode,
   SourceRecord,
+  StoredDraft,
   SyncUpdate,
   View,
 } from './types'
@@ -37,6 +38,11 @@ import { createMockCases, fromCaseView, type AsideCategory, type CaseItem, type 
 // VITE_HALCYON_MOCK=1 shows the built-in test data even inside the app,
 // e.g. for a first run on a phone without any account.
 const native = isTauri() && import.meta.env.VITE_HALCYON_MOCK !== '1'
+
+/** Why the app could not start (its database did not open), or null. */
+export function startupError(): Promise<{ error: string; path: string } | null> {
+  return isTauri() ? invoke('startup_error') : Promise.resolve(null)
+}
 
 export const isMock = !native
 
@@ -205,8 +211,48 @@ export function composeReply(
 }
 
 /** Queues a message; it leaves after the undo window. */
-export function sendMessage(draft: Draft): Promise<{ id: number; send_after: number }> {
-  return native ? invoke('send_message', { draft }) : mock.sendMessage(draft)
+/** Queues a message; `draftId` names the saved draft it came from, which then goes away. */
+export function sendMessage(draft: Draft, draftId: number | null = null): Promise<{ id: number; send_after: number }> {
+  return native ? invoke('send_message', { draft, draftId }) : mock.sendMessage(draft, draftId)
+}
+
+/**
+ * Saves the editor's state locally and returns the draft's id. With `leave`
+ * (the editor closes or is replaced) the copy in the drafts folder follows.
+ */
+export function saveDraft(id: number | null, draft: Draft, leave: boolean): Promise<number> {
+  return native ? invoke('save_draft', { id, draft, leave }) : mock.saveDraft(id, draft)
+}
+
+/** Whether the server signs in at a provider (Google, Microsoft) and this build can. */
+export function oauthProvider(
+  server: ServerConfig,
+): Promise<{ id: string; name: string; available: boolean } | null> {
+  if (native) return invoke('oauth_provider', { server })
+  const host = server.host.trim().toLowerCase()
+  const name = /gmail|googlemail/.test(host)
+    ? 'Google'
+    : /office365|outlook/.test(host)
+      ? 'Microsoft'
+      : null
+  return Promise.resolve(name ? { id: name.toLowerCase(), name, available: false } : null)
+}
+
+/** Signs in at the provider in the browser; the account is saved afterwards. */
+export function oauthSignIn(email: string, server: ServerConfig): Promise<void> {
+  return native
+    ? invoke('oauth_sign_in', { email, server })
+    : Promise.reject('Im Testmodus nicht verfügbar.')
+}
+
+/** Throws a saved draft away, also on the server. */
+export function discardDraft(id: number): Promise<void> {
+  return native ? invoke('discard_draft', { id }) : mock.discardDraft(id)
+}
+
+/** Opens a mail from the drafts folder for editing. */
+export function editServerDraft(messageId: number): Promise<StoredDraft> {
+  return native ? invoke('edit_server_draft', { messageId }) : mock.editServerDraft(messageId)
 }
 
 /** Takes a waiting message back; null if it already left. */

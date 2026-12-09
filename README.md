@@ -92,7 +92,8 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 
 **Installieren (Release-Build, Linux):** baut Halcyon optimiert und
 installiert es nur für den eigenen Benutzer, ohne `sudo`, mit Eintrag im
-App-Menü. Fertige Pakete gibt es noch nicht.
+App-Menü. Fertige Pakete (.deb und AppImage) baut die GitHub-Action
+`release.yml` bei jedem Tag `v*` als Release-Entwurf.
 
 ```bash
 scripts/install-desktop.sh            # bauen und installieren
@@ -124,9 +125,26 @@ Teilen geeignet):
 | `halcyon invoices` | die Rechnungsliste |
 
 Passwörter liegen im System-Schlüsselbund (Secret Service), nie in der
-Datenbank. Die Datenbank liegt unter `~/.local/share/halcyon/halcyon.db`
+Datenbank. Die Datenbank ist mit SQLCipher verschlüsselt; ihr zufälliger
+Schlüssel liegt ebenfalls im Schlüsselbund. Eine ältere, unverschlüsselte
+Datenbank wird beim ersten Öffnen umgestellt. Die Datenbank liegt unter
+`~/.local/share/halcyon/halcyon.db`
 (`--db` oder `HALCYON_DB` zum Überschreiben). Mehr Log-Ausgabe mit
 `HALCYON_LOG=debug`.
+
+**Anmeldung über Google oder Microsoft (OAuth2):** Bei Gmail- und
+Microsoft-Konten bietet der Kontodialog „Mit Google anmelden“ bzw. „Mit
+Microsoft anmelden“ an. Die Anmeldung läuft im Browser; Halcyon speichert nur
+das Refresh-Token im Schlüsselbund. Dafür braucht der Build die Client-IDs
+der eigenen App-Registrierungen, beim Bauen oder zur Laufzeit gesetzt:
+
+| Variable | Wofür |
+|----------|-------|
+| `HALCYON_GOOGLE_CLIENT_ID` | Google-Cloud-Client vom Typ „Desktop-App“ |
+| `HALCYON_GOOGLE_CLIENT_SECRET` | dessen Secret (bei Desktop-Clients nicht geheim) |
+| `HALCYON_MICROSOFT_CLIENT_ID` | Microsoft-Entra-App, öffentlicher Client, Redirect `http://localhost` |
+
+Ohne diese Werte bleibt es beim (App-)Passwort.
 
 ## Aufbau
 
@@ -148,7 +166,7 @@ Hinweise für Mitwirkende und KI-Agenten stehen in [AGENTS.md](AGENTS.md).
 Die ausführliche Planung steht in [ROADMAP.md](ROADMAP.md).
 
 - [x] Kontoerkennung: Provider-Autoconfig, Thunderbird-ISPDB, MX, SRV, Raten
-- [x] IMAP mit TLS/STARTTLS, Login per Passwort (XOAUTH2 vorbereitet)
+- [x] IMAP mit TLS/STARTTLS, Login per Passwort oder OAuth2
 - [x] Abgleich in beide Richtungen: gelesen, markiert, gelöscht, verschoben; sofortige Zustellung (IDLE)
 - [x] Mailinhalte (90 Tage vorgeladen, Rechnungen und Bestellungen weiter zurück), Volltextsuche
 - [x] Sichere Anzeige, Anhänge speichern, Bildvorschau
@@ -163,10 +181,11 @@ Die ausführliche Planung steht in [ROADMAP.md](ROADMAP.md).
 - [ ] Fragerunde auf „Heute" zum schnellen Kennenlernen
 - [ ] Lernender Spamfilter
 - [ ] Optionales KI-Paket (lokal)
-- [ ] OAuth2 (Gmail, Microsoft)
-- [ ] Entwürfe, Anhänge senden, Signaturen
-- [ ] Verschlüsselte Datenbank
-- [ ] Fertige Pakete für Linux (z. B. Flatpak, AppImage)
+- [x] OAuth2 (Gmail, Microsoft); braucht eigene Client-IDs, siehe unten
+- [x] Entwürfe: lokal gesichert und als Kopie im Entwürfe-Ordner
+- [ ] Anhänge senden, Signaturen
+- [x] Verschlüsselte Datenbank (SQLCipher, Schlüssel im Schlüsselbund)
+- [x] Fertige Pakete für Linux (.deb, AppImage); Flatpak offen
 - [ ] Windows
 - [ ] Mobil: Oberfläche für Touch und schmale Bildschirme (Wischen statt Ziehen, eine Spalte), danach Android
 

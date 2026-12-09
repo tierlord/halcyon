@@ -5,9 +5,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use halcyon_core::imap::Credentials;
 use halcyon_core::model::{Account, FolderRole};
-use halcyon_core::secrets::{self, SecretKind};
 use halcyon_core::send;
 use halcyon_core::store::{OutboxItem, Store};
 use serde::Serialize;
@@ -164,37 +162,18 @@ async fn deliver(account: &Account, item: &OutboxItem) -> Result<(), send::Deliv
             true,
         )
     })?;
-    let password = smtp_password(account)
-        .await
-        .ok_or_else(|| fail("Kein Passwort für den Postausgangsserver gespeichert. Bitte im Konto-Dialog das Passwort erneut eingeben.", true))?;
-    send::deliver(smtp, &password, &item.built).await
-}
-
-/// The stored SMTP password; for accounts set up before SMTP passwords were
-/// kept separately, the IMAP password when both use the same login.
-async fn smtp_password(account: &Account) -> Option<String> {
-    let email = account.email.clone();
-    let same_login = account
-        .smtp
-        .as_ref()
-        .is_some_and(|s| s.username == account.imap.username);
-    tauri::async_runtime::spawn_blocking(move || {
-        secrets::load(&email, SecretKind::SmtpPassword)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                same_login
-                    .then(|| {
-                        secrets::load(&email, SecretKind::ImapPassword)
-                            .ok()
-                            .flatten()
-                    })
-                    .flatten()
-            })
-    })
-    .await
-    .ok()
-    .flatten()
+    let credentials = match halcyon_core::oauth::smtp_credentials(account).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Err(fail(
+                "Kein Passwort für den Postausgangsserver gespeichert. Bitte im Konto-Dialog das Passwort erneut eingeben.",
+                true,
+            ));
+        }
+        // An expired sign-in may come back; a missing one needs the user.
+        Err(e) => return Err(fail(&e.to_string(), false)),
+    };
+    send::deliver(smtp, &credentials, &item.built).await
 }
 
 /// Marks the original answered and files the sent copy. Failures here do
@@ -225,21 +204,11 @@ async fn after_sent(app: &AppHandle, store: &mut Store, account: &Account, item:
         );
         return;
     };
-    let email = account.email.clone();
-    let password = tauri::async_runtime::spawn_blocking(move || {
-        secrets::load(&email, SecretKind::ImapPassword)
-    })
-    .await;
-    let Ok(Ok(Some(password))) = password else {
+    let Ok(credentials) = halcyon_core::oauth::imap_credentials(account).await else {
         return;
     };
-    if let Err(e) = send::file_sent_copy(
-        account,
-        &Credentials::Password(password),
-        &sent_folder,
-        &item.built.record,
-    )
-    .await
+    if let Err(e) =
+        send::file_sent_copy(account, &credentials, &sent_folder, &item.built.record).await
     {
         let _ = app.emit(
             "outbox",
