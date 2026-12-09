@@ -90,3 +90,16 @@ Folgerungen:
   an ihrem Platz sind.
 - Bei neuen Szenen im Zweifel kurz im Tauri-Fenster prüfen; der
   Bewegungstest (Strg+Umschalt+B) lässt sich dafür erweitern.
+
+## Tastenkürzel
+
+- Einzeltasten-Kürzel (Buchstaben, `/`, `#`, `?`) lassen sich in den
+  Einstellungen und in der Kürzel-Übersicht abschalten (WCAG 2.1.4). Sie können
+  sonst versehentlich auslösen, etwa bei Spracheingabe.
+- Pfeiltasten, `Esc`, `Entf` und Kombinationen mit `Strg` bleiben immer an: Das
+  ist normale Bedienung, kein Kürzel.
+- Die Übersicht öffnet `?` oder „Alle Tastenkürzel anzeigen“ in den
+  Einstellungen. Die Liste steht in `apps/desktop/src/lib/shortcuts.svelte.ts`;
+  wer ein Kürzel hinzufügt, trägt es dort ein.
+- Hinweise auf Kürzel in der Oberfläche (etwa `/` im Suchfeld) verschwinden,
+  wenn die Kürzel aus sind.

@@ -16,6 +16,7 @@
   import Icon from './Icon.svelte'
   import { accountLabel } from './format'
   import { getThemeMode, setThemeMode, type ThemeMode } from './theme.svelte'
+  import { setShortcutsEnabled, shortcutsEnabled } from './shortcuts.svelte'
   import type { FolderRole, Overview, View } from './types'
 
 
@@ -29,6 +30,7 @@
     onselectsection,
     onshowcases,
     onmanageaccounts,
+    onshowshortcuts,
     oncontext,
   }: {
     overview: Overview | null
@@ -43,6 +45,7 @@
     onselectsection: (s: 'today' | 'invoices') => void
     onshowcases?: () => void
     onmanageaccounts: () => void
+    onshowshortcuts: () => void
     /** Right-click or context-menu key on an item; x/y in window coordinates. */
     oncontext: (target: SidebarTarget, x: number, y: number) => void
   } = $props()
@@ -240,6 +243,34 @@
             <span class="switch-thumb"></span>
           </button>
         </div>
+        <div class="settings-sep"></div>
+        <div class="settings-row">
+          <div class="settings-row-text">
+            <span class="settings-row-title" id="shortcuts-label">Tastenkürzel</span>
+            <span class="settings-row-hint">Einzelne Tasten wie r oder / lösen Aktionen aus</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={shortcutsEnabled()}
+            aria-labelledby="shortcuts-label"
+            class="switch-btn"
+            class:on={shortcutsEnabled()}
+            onclick={() => setShortcutsEnabled(!shortcutsEnabled())}
+          >
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+        <button
+          type="button"
+          class="settings-link"
+          onclick={() => {
+            settingsOpen = false
+            onshowshortcuts()
+          }}
+        >
+          Alle Tastenkürzel anzeigen
+        </button>
       </div>
     {/if}
   </div>
@@ -494,6 +525,20 @@
     font-size: 11px;
     color: var(--text-muted);
     line-height: 1.35;
+  }
+  .settings-link {
+    align-self: flex-start;
+    padding: 2px 0;
+    border: 0;
+    background: none;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .settings-link:hover {
+    color: var(--text);
   }
   .switch-btn {
     flex: none;
