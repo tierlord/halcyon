@@ -696,7 +696,7 @@
           {#if heldOpen}
             <ul class="held-list" transition:slide={{ duration: EXPAND_MS }}>
               {#each model.held.rows as r (r.message.id)}
-                {@const style = brandFor(r.message.header.from_addr, r.sender)}
+                {@const style = brandFor(null, r.sender)}
                 <li
                   class="held-item brand-scope"
                   {style}
@@ -705,7 +705,7 @@
                     messageId: r.message.id,
                     current: bundleTarget(OTHER_KEY),
                     label: `${r.sender}: ${r.subject}`,
-                    brandEmail: r.message.header.from_addr,
+                    brandEmail: null,
                     name: r.sender,
                     style,
                   }}
