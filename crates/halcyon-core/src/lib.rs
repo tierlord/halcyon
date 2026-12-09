@@ -22,6 +22,7 @@ pub mod linker;
 pub mod mask;
 pub mod model;
 pub mod notify;
+pub mod oauth;
 pub mod phishing;
 pub mod phishing_store;
 pub mod reply;

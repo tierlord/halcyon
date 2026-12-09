@@ -30,6 +30,7 @@ use halcyon_core::linker;
 use halcyon_core::model::{
     Account, AccountKind, AuthMethod, FolderRole, MessageSummary, ServerConfig,
 };
+use halcyon_core::oauth;
 use halcyon_core::secrets::{self, SecretKind};
 use halcyon_core::store::{CachedLogo, Store};
 use halcyon_core::sync::{self, SyncEvent};
@@ -350,6 +351,29 @@ fn may_receive_password(
     }))
 }
 
+/// Whether the account's server signs in with OAuth, and whether this build
+/// can (has a client ID for the provider).
+#[tauri::command]
+fn oauth_provider(server: ServerConfig) -> Option<oauth::ProviderInfo> {
+    oauth::provider_info(&server)
+}
+
+/// Signs in at the provider in the system browser and keeps the refresh
+/// token. The account itself is saved afterwards with `save_account`.
+#[tauri::command]
+async fn oauth_sign_in(email: String, server: ServerConfig) -> CmdResult<()> {
+    let email = email.trim().to_string();
+    let provider = oauth::provider_for(&server.host)
+        .ok_or("Für diesen Server gibt es keine Anmeldung über den Anbieter.")?;
+    let tokens = oauth::sign_in(provider, &email, |url| {
+        tauri_plugin_opener::open_url(url, None::<&str>)
+            .map_err(|e| halcyon_core::Error::Other(e.to_string()))
+    })
+    .await
+    .map_err(err)?;
+    oauth::complete_sign_in(&email, &tokens).await.map_err(err)
+}
+
 /// Checks that the server is reachable, speaks IMAP and presents a valid TLS
 /// certificate for its name – without sending any credentials. Only servers
 /// that pass may receive the password afterwards.
@@ -408,7 +432,10 @@ async fn save_account(
             (None, Some(_)) => true,
             _ => false,
         };
-        if (imap_changed || smtp_changed) && pw.is_none() {
+        if (imap_changed || smtp_changed)
+            && pw.is_none()
+            && account.imap.auth == AuthMethod::Password
+        {
             return Err(
                 "Die Servereinstellungen wurden geändert. Bitte gib das Passwort erneut ein, \
                  damit es nicht ungeprüft an einen anderen Server geht."
@@ -445,6 +472,12 @@ async fn save_account(
         && account.imap.auth == AuthMethod::Password
     {
         imap::probe(&account.imap, &Credentials::Password(pw.clone()))
+            .await
+            .map_err(err)?;
+    } else if account.imap.auth == AuthMethod::OAuth2 {
+        // Signed in just before (`oauth_sign_in`); the token must work here.
+        let token = oauth::access_token(&account).await.map_err(err)?;
+        imap::probe(&account.imap, &Credentials::OAuth2(token))
             .await
             .map_err(err)?;
     } else if account.id == 0 {
@@ -504,9 +537,11 @@ async fn delete_account(app: AppHandle, state: State<'_, AppState>, id: i64) -> 
         acc.email
     };
 
+    oauth::forget(&email);
     tauri::async_runtime::spawn_blocking(move || -> halcyon_core::Result<()> {
         secrets::delete(&email, SecretKind::ImapPassword)?;
         secrets::delete(&email, SecretKind::SmtpPassword)?;
+        secrets::delete(&email, SecretKind::OAuthRefreshToken)?;
         Ok(())
     })
     .await
@@ -601,28 +636,8 @@ async fn run_sync(app: &AppHandle, db_path: &std::path::Path) -> usize {
         emit(SyncUpdate::Account {
             email: email.clone(),
         });
-        // The keychain call blocks on D-Bus.
-        let lookup_email = email.clone();
-        let password = tauri::async_runtime::spawn_blocking(move || {
-            secrets::load(&lookup_email, SecretKind::ImapPassword)
-        })
-        .await;
-        let password = match password {
-            Ok(Ok(Some(p))) => p,
-            Ok(Ok(None)) => {
-                emit(SyncUpdate::Failed {
-                    email,
-                    error: "Kein Passwort im Schlüsselbund".into(),
-                });
-                continue;
-            }
-            Ok(Err(e)) => {
-                emit(SyncUpdate::Failed {
-                    email,
-                    error: e.to_string(),
-                });
-                continue;
-            }
+        let credentials = match oauth::imap_credentials(&account).await {
+            Ok(c) => c,
             Err(e) => {
                 emit(SyncUpdate::Failed {
                     email,
@@ -631,38 +646,33 @@ async fn run_sync(app: &AppHandle, db_path: &std::path::Path) -> usize {
                 continue;
             }
         };
-        let result = sync::sync_account(
-            &mut store,
-            &account,
-            &Credentials::Password(password),
-            |event| match event {
-                SyncEvent::FolderStarted { path, new_messages } if new_messages > 0 => {
-                    emit(SyncUpdate::Folder {
-                        email: email.clone(),
-                        path: path.to_string(),
-                        done: 0,
-                        total: new_messages,
-                    })
-                }
-                SyncEvent::Progress { path, done, total } => emit(SyncUpdate::Folder {
+        let result = sync::sync_account(&mut store, &account, &credentials, |event| match event {
+            SyncEvent::FolderStarted { path, new_messages } if new_messages > 0 => {
+                emit(SyncUpdate::Folder {
                     email: email.clone(),
                     path: path.to_string(),
-                    done,
-                    total,
-                }),
-                SyncEvent::Bodies { path, done, total } => emit(SyncUpdate::Bodies {
-                    email: email.clone(),
-                    path: path.to_string(),
-                    done,
-                    total,
-                }),
-                SyncEvent::FolderFailed { path, error } => emit(SyncUpdate::Failed {
-                    email: email.clone(),
-                    error: format!("{path}: {error}"),
-                }),
-                _ => {}
-            },
-        )
+                    done: 0,
+                    total: new_messages,
+                })
+            }
+            SyncEvent::Progress { path, done, total } => emit(SyncUpdate::Folder {
+                email: email.clone(),
+                path: path.to_string(),
+                done,
+                total,
+            }),
+            SyncEvent::Bodies { path, done, total } => emit(SyncUpdate::Bodies {
+                email: email.clone(),
+                path: path.to_string(),
+                done,
+                total,
+            }),
+            SyncEvent::FolderFailed { path, error } => emit(SyncUpdate::Failed {
+                email: email.clone(),
+                error: format!("{path}: {error}"),
+            }),
+            _ => {}
+        })
         .await;
         match result {
             Ok(report) => total_new += report.new_messages,
@@ -703,17 +713,10 @@ async fn raw_message(state: &State<'_, AppState>, message_id: i64) -> CmdResult<
     }
     let message = message.ok_or("Nachricht nicht gefunden.")?;
     let account = account.ok_or("Konto nicht gefunden.")?;
-    let email = account.email.clone();
-    let password = tauri::async_runtime::spawn_blocking(move || {
-        secrets::load(&email, SecretKind::ImapPassword)
-    })
-    .await
-    .map_err(err)?
-    .map_err(err)?
-    .ok_or("Kein Passwort im Schlüsselbund.")?;
+    let credentials = oauth::imap_credentials(&account).await.map_err(err)?;
     let raw = sync::download_message(
         &account,
-        &Credentials::Password(password),
+        &credentials,
         &message.folder_path,
         message.header.uid,
     )
@@ -1199,18 +1202,15 @@ async fn run_flush(app: &AppHandle) {
         {
             continue;
         }
-        let email = account.email.clone();
-        let password = tauri::async_runtime::spawn_blocking(move || {
-            secrets::load(&email, SecretKind::ImapPassword)
-        })
-        .await;
-        let Ok(Ok(Some(password))) = password else {
-            report(&account.email, "kein Passwort im Schlüsselbund".into());
-            continue;
+        let credentials = match oauth::imap_credentials(&account).await {
+            Ok(c) => c,
+            Err(e) => {
+                report(&account.email, e.to_string());
+                continue;
+            }
         };
         let result = async {
-            let (mut session, caps) =
-                imap::login(&account.imap, &Credentials::Password(password)).await?;
+            let (mut session, caps) = imap::login(&account.imap, &credentials).await?;
             let sent = sync::flush_changes(&mut store, &mut session, &caps, account.id).await;
             let _ = session.logout().await;
             sent
@@ -1999,6 +1999,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             startup_error,
+            oauth_provider,
+            oauth_sign_in,
             overview,
             messages,
             search,

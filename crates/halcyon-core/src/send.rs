@@ -9,7 +9,7 @@
 use std::time::{Duration, SystemTime};
 
 use lettre::message::{Mailbox, header::ContentType};
-use lettre::transport::smtp::authentication::Credentials as SmtpCredentials;
+use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, Mechanism};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 
@@ -179,7 +179,7 @@ fn random_token() -> String {
 
 fn transport(
     server: &ServerConfig,
-    password: Option<&str>,
+    credentials: Option<&Credentials>,
 ) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
     server.validate()?;
     let builder = match server.security {
@@ -193,11 +193,15 @@ fn transport(
     .map_err(|e| Error::Tls(e.to_string()))?
     .port(server.port)
     .timeout(Some(SMTP_TIMEOUT));
-    let builder = match password {
-        Some(pw) => builder.credentials(SmtpCredentials::new(
-            server.username.clone(),
-            pw.to_string(),
-        )),
+    let builder = match credentials {
+        Some(Credentials::Password(pw)) => {
+            builder.credentials(SmtpCredentials::new(server.username.clone(), pw.clone()))
+        }
+        // The access token takes the password's place; only XOAUTH2 may
+        // carry it (PLAIN would send it as a password).
+        Some(Credentials::OAuth2(token)) => builder
+            .credentials(SmtpCredentials::new(server.username.clone(), token.clone()))
+            .authentication(vec![Mechanism::Xoauth2]),
         None => builder,
     };
     Ok(builder.build())
@@ -228,11 +232,11 @@ pub struct DeliveryError {
 /// Hands the message to the SMTP server.
 pub async fn deliver(
     server: &ServerConfig,
-    password: &str,
+    credentials: &Credentials,
     built: &Built,
 ) -> std::result::Result<(), DeliveryError> {
     let fail = |message: String, permanent| DeliveryError { message, permanent };
-    let transport = transport(server, Some(password)).map_err(|e| fail(e.to_string(), true))?;
+    let transport = transport(server, Some(credentials)).map_err(|e| fail(e.to_string(), true))?;
     let from: Address = built
         .envelope_from
         .parse()

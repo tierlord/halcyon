@@ -9,10 +9,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use halcyon_core::imap::{self, Credentials};
+use halcyon_core::imap;
 use halcyon_core::model::{Account, FolderRole, MessageSummary};
 use halcyon_core::notify::{NotifyInput, notification_text, should_notify};
-use halcyon_core::secrets::{self, SecretKind};
 use halcyon_core::sources::derive_source_key;
 use halcyon_core::store::Store;
 use halcyon_core::sync;
@@ -105,16 +104,11 @@ async fn watch(app: AppHandle, account: Account) {
 
 /// Runs until the connection breaks.
 async fn watch_connected(app: &AppHandle, account: &Account) -> Result<(), String> {
-    let email = account.email.clone();
-    let password = tauri::async_runtime::spawn_blocking(move || {
-        secrets::load(&email, SecretKind::ImapPassword)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?
-    .ok_or("kein Passwort im Schlüsselbund")?;
+    let credentials = halcyon_core::oauth::imap_credentials(account)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let (mut session, caps) = imap::login(&account.imap, &Credentials::Password(password))
+    let (mut session, caps) = imap::login(&account.imap, &credentials)
         .await
         .map_err(|e| e.to_string())?;
     let db_path = app.state::<AppState>().db_path.clone();

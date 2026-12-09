@@ -5,8 +5,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use halcyon_core::drafts::{self as core_drafts, StoredDraft};
-use halcyon_core::imap::Credentials;
-use halcyon_core::secrets::{self, SecretKind};
 use halcyon_core::send::Draft;
 use halcyon_core::store::Store;
 use tauri::{AppHandle, Manager, State};
@@ -99,15 +97,6 @@ pub fn schedule(app: &AppHandle) {
     });
 }
 
-async fn imap_password(email: &str) -> Option<String> {
-    let email = email.to_string();
-    tauri::async_runtime::spawn_blocking(move || secrets::load(&email, SecretKind::ImapPassword))
-        .await
-        .ok()?
-        .ok()
-        .flatten()
-}
-
 // Failures stay quiet: the draft is safe locally and the next run (next
 // time a draft is left, or the next start) tries again.
 async fn run(app: &AppHandle) {
@@ -136,10 +125,9 @@ async fn run(app: &AppHandle) {
             tracing::info!(account = account.id, "no drafts folder; drafts stay local");
             continue;
         };
-        let Some(password) = imap_password(&account.email).await else {
+        let Ok(credentials) = halcyon_core::oauth::imap_credentials(account).await else {
             continue;
         };
-        let credentials = Credentials::Password(password);
 
         for upload in mine {
             match core_drafts::upload(account, &credentials, &folder, &upload.draft).await {

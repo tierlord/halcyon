@@ -224,6 +224,27 @@ export function saveDraft(id: number | null, draft: Draft, leave: boolean): Prom
   return native ? invoke('save_draft', { id, draft, leave }) : mock.saveDraft(id, draft)
 }
 
+/** Whether the server signs in at a provider (Google, Microsoft) and this build can. */
+export function oauthProvider(
+  server: ServerConfig,
+): Promise<{ id: string; name: string; available: boolean } | null> {
+  if (native) return invoke('oauth_provider', { server })
+  const host = server.host.trim().toLowerCase()
+  const name = /gmail|googlemail/.test(host)
+    ? 'Google'
+    : /office365|outlook/.test(host)
+      ? 'Microsoft'
+      : null
+  return Promise.resolve(name ? { id: name.toLowerCase(), name, available: false } : null)
+}
+
+/** Signs in at the provider in the browser; the account is saved afterwards. */
+export function oauthSignIn(email: string, server: ServerConfig): Promise<void> {
+  return native
+    ? invoke('oauth_sign_in', { email, server })
+    : Promise.reject('Im Testmodus nicht verfügbar.')
+}
+
 /** Throws a saved draft away, also on the server. */
 export function discardDraft(id: number): Promise<void> {
   return native ? invoke('discard_draft', { id }) : mock.discardDraft(id)
