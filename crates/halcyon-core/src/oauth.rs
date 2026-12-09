@@ -107,9 +107,12 @@ pub struct Client {
 impl Provider {
     /// The client for this build, if one was configured.
     pub fn client(&self) -> Option<Client> {
-        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
-        let id = env(self.client_id_env).or(self.client_id_build.map(str::to_string))?;
-        let secret = env(self.client_secret_env).or(self.client_secret_build.map(str::to_string));
+        // An unset CI secret arrives as an empty string; treat it as unset.
+        let set = |v: &str| !v.trim().is_empty();
+        let build = |v: Option<&str>| v.filter(|v| set(v)).map(str::to_string);
+        let env = |name: &str| std::env::var(name).ok().filter(|v| set(v));
+        let id = env(self.client_id_env).or_else(|| build(self.client_id_build))?;
+        let secret = env(self.client_secret_env).or_else(|| build(self.client_secret_build));
         Some(Client { id, secret })
     }
 }
