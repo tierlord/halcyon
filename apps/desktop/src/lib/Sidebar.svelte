@@ -28,6 +28,7 @@
     onselect,
     onselectsection,
     onshowcases,
+    casesActive = false,
     onmanageaccounts,
     oncontext,
   }: {
@@ -42,6 +43,8 @@
     onselect: (v: View) => void
     onselectsection: (s: 'today' | 'invoices') => void
     onshowcases?: () => void
+    /** "Vorgänge & Quellen" led to the current view; it is marked instead of the inbox. */
+    casesActive?: boolean
     onmanageaccounts: () => void
     /** Right-click or context-menu key on an item; x/y in window coordinates. */
     oncontext: (target: SidebarTarget, x: number, y: number) => void
@@ -71,7 +74,8 @@
   }
 
   const inMail = $derived(section === 'mail')
-  const isUnified = (role: FolderRole) => inMail && view.kind === 'unified' && view.role === role
+  const isUnified = (role: FolderRole) =>
+    inMail && !casesActive && view.kind === 'unified' && view.role === role
   let expandedAccountId = $state<number | null>(null)
   let autoExpandedOnce = false
   let settingsOpen = $state(false)
@@ -260,7 +264,7 @@
     </li>
     {#if onshowcases}
       <li>
-        <button class="item" onclick={onshowcases}>
+        <button class="item" class:active={casesActive} onclick={onshowcases}>
           <Icon name="folder" />
           <span class="label">Vorgänge &amp; Quellen</span>
         </button>
