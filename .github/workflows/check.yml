@@ -51,6 +51,19 @@ jobs:
         working-directory: apps/desktop
         run: pnpm check
 
+      # A build as `tauri build` makes it must not carry the sample mail of
+      # mock.ts (its addresses all end in `.example`).
+      - name: Oberfläche – Paket ohne Testdaten
+        working-directory: apps/desktop
+        env:
+          TAURI_ENV_PLATFORM: linux
+        run: |
+          pnpm build
+          if grep -oE '[a-z0-9.-]+@[a-z0-9-]+\.example\b' dist/assets/*.js; then
+            echo "Testdaten im fertigen Paket" >&2
+            exit 1
+          fi
+
       # Also needed by the Rust build: Tauri embeds apps/desktop/dist.
       - name: Oberfläche – pnpm build
         working-directory: apps/desktop

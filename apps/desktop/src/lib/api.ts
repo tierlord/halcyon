@@ -36,8 +36,10 @@ import type {
 import { createMockCases, fromCaseView, type AsideCategory, type CaseItem, type CaseStatus, type CaseView } from './cases'
 
 // VITE_HALCYON_MOCK=1 shows the built-in test data even inside the app,
-// e.g. for a first run on a phone without any account.
-const native = isTauri() && import.meta.env.VITE_HALCYON_MOCK !== '1'
+// e.g. for a first run on a phone without any account. A shipped build
+// (see vite.config.ts) has no test data and is always native.
+const native =
+  import.meta.env.HALCYON_SHIP === true || (isTauri() && import.meta.env.VITE_HALCYON_MOCK !== '1')
 
 /** Why the app could not start (its database did not open), or null. */
 export function startupError(): Promise<{ error: string; path: string } | null> {
@@ -174,6 +176,26 @@ export function saveBrandLogoAppearance(
   return native
     ? invoke('save_brand_logo_appearance', { domain, bg, padded, scale })
     : mock.saveBrandLogoAppearance(domain, bg, padded, scale)
+}
+
+/** How long a copied one-time code stays on the clipboard (as in clipboard.rs). */
+export const SECRET_TTL_MS = 60_000
+
+/**
+ * Copies a one-time code. It is kept out of clipboard histories where the
+ * desktop allows it and removed again after a minute, unless something else
+ * was copied since.
+ */
+export async function copySecret(text: string): Promise<void> {
+  if (native) return invoke('copy_secret', { text })
+  await navigator.clipboard.writeText(text)
+  setTimeout(async () => {
+    try {
+      if ((await navigator.clipboard.readText()) === text) await navigator.clipboard.writeText('')
+    } catch {
+      // Reading may be refused in the browser preview; the code then stays.
+    }
+  }, SECRET_TTL_MS)
 }
 
 /** Clears all cached brand logos. */

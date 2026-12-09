@@ -4,6 +4,7 @@
   import { slide } from 'svelte/transition'
   import Icon from './Icon.svelte'
   import { getBrandLogo, subscribeLogos } from './brandLogos'
+  import { holdsBack, logoAddress } from './phishing'
   import { accountLabel, listDate } from './format'
   import { isFlagged, isSeen, type MessageSummary, type MessageTurnInfo } from './types'
 
@@ -224,7 +225,7 @@
       {#each messages as m (m.id)}
         {@const unread = !isSeen(m)}
         {@const isOutgoing = m.folder_role === 'sent'}
-        {@const logo = (void logoVersion, !isOutgoing && m.header.dmarc_pass ? getBrandLogo(m.header.from_addr) : null)}
+        {@const logo = (void logoVersion, !isOutgoing && m.header.dmarc_pass ? getBrandLogo(logoAddress(m)) : null)}
         <li
           data-id={m.id}
           class:selected={m.id === selectedId}
@@ -270,8 +271,8 @@
         {@const containsSelected = group.items.some((item) => item.id === selectedId)}
         {@const isExpanded = group.isThread && (expandedThreadKeys.has(group.key) || containsSelected)}
         {@const isHighlighted = group.items.some((item) => highlightedIds.includes(item.id))}
-        {@const brandSource = group.items.find((item) => item.folder_role !== 'sent' && item.header.dmarc_pass) ?? m}
-        {@const logo = (void logoVersion, brandSource.folder_role !== 'sent' && brandSource.header.dmarc_pass ? getBrandLogo(brandSource.header.from_addr) : null)}
+        {@const brandSource = group.items.find((item) => item.folder_role !== 'sent' && item.header.dmarc_pass && !holdsBack(item)) ?? m}
+        {@const logo = (void logoVersion, brandSource.folder_role !== 'sent' && brandSource.header.dmarc_pass ? getBrandLogo(logoAddress(brandSource)) : null)}
 
         {#if !group.isThread}
           {@const unread = !isSeen(m)}

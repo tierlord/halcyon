@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte'
   import { initials, longDate } from './format'
   import { isAppDark } from './theme.svelte'
-  import { checkLink, holdsBack, ISSUE_TEXT, isStrong, type LinkIssue } from './phishing'
+  import { checkLink, holdsBack, ISSUE_TEXT, isStrong, logoAddress, type LinkIssue } from './phishing'
   import { isFlagged, isSeen, type MaskedPreview, type MessageSummary, type MessageView } from './types'
 
   let {
@@ -105,7 +105,7 @@
   const senderLogo = $derived.by(() => {
     void logoVersion
     if (!message || message.folder_role === 'sent' || !message.header.dmarc_pass) return null
-    return getBrandLogo(message.header.from_addr)
+    return getBrandLogo(logoAddress(message))
   })
 
   // Requests can overlap while flipping through messages; only the newest
@@ -150,7 +150,12 @@
   })
 
   async function copyOtp(code: string) {
-    await navigator.clipboard.writeText(code)
+    try {
+      await api.copySecret(code)
+    } catch (e) {
+      notice = String(e)
+      return
+    }
     otpCopied = true
     setTimeout(() => {
       otpCopied = false
@@ -417,8 +422,9 @@
           <Icon name="copy" size={16} />
           <span>Bestätigungscode erkannt: <strong class="otp-code">{view.otp_code}</strong></span>
           <div class="hint-actions">
-            <button type="button" class="small-btn primary" onclick={() => copyOtp(view!.otp_code!)}>
-              {otpCopied ? 'Kopiert ✓' : 'Code kopieren'}
+            <button type="button" class="small-btn primary" onclick={() => copyOtp(view!.otp_code!)}
+              title="Der Code bleibt eine Minute in der Zwischenablage.">
+              {otpCopied ? 'Kopiert ✓ (1 Minute)' : 'Code kopieren'}
             </button>
           </div>
         </div>

@@ -9,6 +9,7 @@
 //! Queries that can take a moment (lists, search, cases, invoices) are
 //! therefore `async`; quick single-row writes stay plain.
 
+mod clipboard;
 mod drafts;
 mod outbox;
 mod watch;
@@ -1247,6 +1248,19 @@ async fn brand_logo(state: State<'_, AppState>, domain: String) -> CmdResult<Opt
         }
     }
 
+    // Never ask a domain we know only from mail the phishing check flagged:
+    // the request would tell the sender that the mail arrived. Nothing is
+    // cached, so the logo comes once an ordinary mail from it arrives.
+    if !state
+        .store
+        .lock()
+        .map_err(err)?
+        .may_fetch_brand_logo(&domain)
+        .map_err(err)?
+    {
+        return Ok(None);
+    }
+
     let _permit = state.logo_semaphore.acquire().await.map_err(err)?;
     // Re-check cache after acquiring semaphore in case another request resolved it.
     {
@@ -1304,6 +1318,17 @@ fn save_brand_logo_appearance(
             .map_err(err)?;
     }
     Ok(())
+}
+
+/// Copies a one-time code; it leaves the clipboard again after a minute.
+#[tauri::command]
+async fn copy_secret(text: String) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        clipboard::copy_secret(text, clipboard::SECRET_TTL)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -2027,6 +2052,7 @@ pub fn run() {
             brand_logo,
             save_brand_logo_appearance,
             clear_brand_logos,
+            copy_secret,
             cases,
             set_case_status,
             auto_mark_read,
