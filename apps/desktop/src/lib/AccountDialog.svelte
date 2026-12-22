@@ -687,6 +687,17 @@
                     Angemeldet über <strong>{provider.name}</strong>. Halcyon kennt dein Passwort
                     nicht.
                   </p>
+                  {#if !signedIn && provider.available}
+                    <button
+                      type="button"
+                      class="btn"
+                      onclick={signInWithProvider}
+                      disabled={signingIn || saving}
+                    >
+                      {signingIn ? 'Warte auf den Browser …' : 'Erneut anmelden'}
+                    </button>
+                    <p class="muted small">Nötig, wenn die Anmeldung abgelaufen ist.</p>
+                  {/if}
                 {:else if provider.available}
                   <button
                     type="button"

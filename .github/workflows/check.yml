@@ -31,7 +31,12 @@ jobs:
       - name: Rust
         run: rustup toolchain install
 
+      # Only the downloaded crates. A restored target directory can lack files
+      # that Cargo still counts as built ("extern location for serde does not
+      # exist"), which fails the run although the code is fine.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
 
       - uses: pnpm/action-setup@v4
         with:
