@@ -77,6 +77,11 @@ export function isCharacterKey(key: string): boolean {
   return /^[a-z/#?]$/i.test(key)
 }
 
+/** " (R)" for a tooltip; empty while the single-key shortcuts are off. */
+export function keyHint(key: string): string {
+  return enabled ? ` (${key})` : ''
+}
+
 /** Whether a combination still works with the switch off. */
 export function staysOn(combo: string[]): boolean {
   return combo.length > 1 || !isCharacterKey(combo[0])

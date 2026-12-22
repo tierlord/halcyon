@@ -16,7 +16,7 @@
   import type { SidebarTarget } from './lib/Sidebar.svelte'
   import Icon from './lib/Icon.svelte'
   import ShortcutsDialog from './lib/ShortcutsDialog.svelte'
-  import { isCharacterKey, shortcutsEnabled } from './lib/shortcuts.svelte'
+  import { isCharacterKey, keyHint, shortcutsEnabled } from './lib/shortcuts.svelte'
   import Invoices from './lib/Invoices.svelte'
   import MessageList from './lib/MessageList.svelte'
   import ReadingPane from './lib/ReadingPane.svelte'
@@ -1189,7 +1189,7 @@
         <span>{syncStatus}</span>
       </div>
 
-      <button class="compose" onclick={newMessage} title="Neue Nachricht (C)">
+      <button class="compose" onclick={newMessage} title={`Neue Nachricht${keyHint('C')}`}>
         <Icon name="compose" />
         <span>Verfassen</span>
       </button>

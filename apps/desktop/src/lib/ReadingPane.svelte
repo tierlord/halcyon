@@ -3,10 +3,10 @@
   import * as api from './api'
   import { getBrandLogo, subscribeLogos } from './brandLogos'
   import Icon from './Icon.svelte'
+  import { keyHint, shortcutsEnabled } from './shortcuts.svelte'
   import { initials, longDate } from './format'
   import { isAppDark } from './theme.svelte'
   import { checkLink, holdsBack, ISSUE_TEXT, isStrong, type LinkIssue } from './phishing'
-  import { shortcutsEnabled } from './shortcuts.svelte'
   import { isFlagged, isSeen, type MaskedPreview, type MessageSummary, type MessageView } from './types'
 
   let {
@@ -299,7 +299,7 @@
           <span>Weiter bearbeiten</span>
         </button>
       {/if}
-      <button type="button" class="action" onclick={() => onreply(message, 'reply')} title="Antworten (R)">
+      <button type="button" class="action" onclick={() => onreply(message, 'reply')} title={`Antworten${keyHint('R')}`}>
         <Icon name="reply" size={16} />
         <span>Antworten</span>
       </button>
@@ -308,7 +308,7 @@
           type="button"
           class="action icon-only"
           onclick={() => onreply(message, 'reply_all')}
-          title="Allen antworten (A)"
+          title={`Allen antworten${keyHint('A')}`}
           aria-label="Allen antworten"
         >
           <Icon name="replyall" size={16} />
@@ -318,7 +318,7 @@
         type="button"
         class="action icon-only"
         onclick={() => onreply(message, 'forward')}
-        title="Weiterleiten (F)"
+        title={`Weiterleiten${keyHint('F')}`}
         aria-label="Weiterleiten"
       >
         <Icon name="forward" size={16} />
@@ -328,7 +328,7 @@
         type="button"
         class="action"
         onclick={() => ontoggleread(message)}
-        title={isSeen(message) ? 'Als ungelesen markieren (U)' : 'Als gelesen markieren (U)'}
+        title={(isSeen(message) ? 'Als ungelesen markieren' : 'Als gelesen markieren') + keyHint('U')}
       >
         <Icon name={isSeen(message) ? 'mail' : 'mailopen'} size={16} />
         <span>{isSeen(message) ? 'Ungelesen' : 'Gelesen'}</span>
@@ -338,7 +338,7 @@
         class="action icon-only"
         class:on={isFlagged(message)}
         onclick={() => ontoggleflag(message)}
-        title="Markieren (S)"
+        title={`Markieren${keyHint('S')}`}
         aria-label="Markieren"
         aria-pressed={isFlagged(message)}
       >
