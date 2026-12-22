@@ -575,14 +575,15 @@
    * The open editor. `session` tells one editor from the next: a replaced
    * editor reports its kept text late, and that must not land in the new one.
    */
-  type Composing = { session: number; draft: Draft; draftId: number | null | Promise<number | null> }
+  type Composing = { session: number; draft: Draft; draftId: number | null | Promise<number | null>; unsaved: boolean }
   let composing: Composing | null = $state(null)
   // Bumped to build the editor anew (a new message, or new text for it).
   let composerKey = $state(0)
   let composerSession = 0
 
-  function openComposer(d: Draft, draftId: number | null = null) {
-    composing = { session: ++composerSession, draft: d, draftId }
+  /** `unsaved`: the text exists nowhere else, so closing the editor must keep it. */
+  function openComposer(d: Draft, draftId: number | null = null, unsaved = false) {
+    composing = { session: ++composerSession, draft: d, draftId, unsaved }
     composerKey++
   }
 
@@ -596,7 +597,7 @@
     // state from before the change; look once the change is through.
     queueMicrotask(() => {
       if (composing?.session === session) {
-        composing = { session, draft: d, draftId }
+        composing = { session, draft: d, draftId, unsaved: false }
         composerKey++
       } else {
         showToast({ kind: 'kept', draft: d, draftId }, 6000)
@@ -681,7 +682,7 @@
   async function undoSend(id: number) {
     const draft = await api.cancelSend(id)
     if (draft) {
-      openComposer(draft)
+      openComposer(draft, null, true)
       showToast({ kind: 'info', text: 'Senden abgebrochen.' }, 3000)
     } else {
       showToast({ kind: 'info', text: 'Zu spät – die Nachricht ist schon unterwegs.' }, 4000)
@@ -690,7 +691,7 @@
 
   async function editFailed(id: number) {
     const draft = await api.takeFailed(id)
-    if (draft) openComposer(draft)
+    if (draft) openComposer(draft, null, true)
     toast = null
   }
 
@@ -1251,6 +1252,7 @@
             <Composer
               initial={composing.draft}
               draftId={composing.draftId}
+              unsaved={composing.unsaved}
               session={composing.session}
               accounts={overview?.accounts ?? []}
               onsend={send}
@@ -1339,6 +1341,7 @@
             <Composer
               initial={composing.draft}
               draftId={composing.draftId}
+              unsaved={composing.unsaved}
               session={composing.session}
               accounts={overview?.accounts ?? []}
               onsend={send}

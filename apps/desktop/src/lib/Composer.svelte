@@ -8,6 +8,7 @@
   let {
     initial,
     draftId = null,
+    unsaved = false,
     session = 0,
     accounts,
     onsend,
@@ -17,6 +18,8 @@
     initial: Draft
     /** The saved draft this editor continues, if any (maybe still being saved). */
     draftId?: number | null | Promise<number | null>
+    /** The text is saved nowhere yet (sending was undone or failed): keep it even if untouched. */
+    unsaved?: boolean
     /** Which editor this is, handed back with `onkept`. */
     session?: number
     accounts: AccountInfo[]
@@ -65,7 +68,13 @@
 
   // svelte-ignore state_referenced_locally
   const original = JSON.stringify([to, cc, bcc, subject, body])
-  const dirty = $derived(JSON.stringify([to, cc, bcc, subject, body]) !== original)
+  // svelte-ignore state_referenced_locally
+  const onlyHere = unsaved
+  // svelte-ignore state_referenced_locally
+  const startedFrom = draftId
+  const dirty = $derived(onlyHere || JSON.stringify([to, cc, bcc, subject, body]) !== original)
+  /** Autosaved since the editor opened; the saved text may differ from the one shown. */
+  let autosaved = false
 
   function draft(): Draft | string {
     const parsed = [to, cc, bcc].map(parseRecipients)
@@ -106,7 +115,10 @@
     void [to, cc, bcc, subject, body, accountId]
     if (!dirty) return
     clearTimeout(autosaveTimer)
-    autosaveTimer = setTimeout(() => save(false), AUTOSAVE_MS)
+    autosaveTimer = setTimeout(() => {
+      autosaved = true
+      save(false)
+    }, AUTOSAVE_MS)
     return () => clearTimeout(autosaveTimer)
   })
 
@@ -114,8 +126,18 @@
   // copied to the drafts folder in the background.
   onDestroy(() => {
     clearTimeout(autosaveTimer)
-    // Unchanged here: whatever was there is saved already.
-    if (finished || !dirty) return
+    if (finished) return
+    if (!dirty) {
+      // Back to how it was. Autosave may have kept something in between:
+      // restore the saved draft, or drop the one it created.
+      if (autosaved && startedFrom !== null) save(true)
+      else if (autosaved) {
+        void saving.then(async () => {
+          if (savedId !== null) await api.discardDraft(savedId)
+        })
+      }
+      return
+    }
     const d = snapshot()
     save(true)
     onkept?.(mySession, d, saving.then(() => savedId))

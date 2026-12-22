@@ -393,6 +393,27 @@ async fn check_server(
     ))
 }
 
+/// With a provider sign-in (OAuth) for incoming mail there is no password
+/// to give to a new outgoing server, so that one has to belong to the same
+/// provider.
+fn check_oauth_smtp(account: &Account, has_password: bool) -> CmdResult<()> {
+    let Some(smtp) = &account.smtp else {
+        return Ok(());
+    };
+    if account.imap.auth != AuthMethod::OAuth2 || has_password {
+        return Ok(());
+    }
+    let provider = |s: &ServerConfig| oauth::provider_for(&s.host).map(|p| p.id);
+    if smtp.auth == AuthMethod::OAuth2 && provider(smtp) == provider(&account.imap) {
+        return Ok(());
+    }
+    Err(
+        "Bei der Anmeldung über den Anbieter muss auch der Postausgangsserver zu diesem Anbieter \
+         gehören. Für einen anderen Server bitte ein App-Passwort verwenden."
+            .into(),
+    )
+}
+
 #[tauri::command]
 async fn save_account(
     app: AppHandle,
@@ -442,6 +463,13 @@ async fn save_account(
                     .into(),
             );
         }
+        // The provider sign-in covers only the provider's servers. A stored
+        // password must not follow to a new outgoing server unasked.
+        if smtp_changed {
+            check_oauth_smtp(&account, pw.is_some())?;
+        }
+    } else {
+        check_oauth_smtp(&account, pw.is_some())?;
     }
 
     if pw.is_some() && !may_receive_password(&state, &account.email, &account.imap)? {
@@ -1992,7 +2020,7 @@ pub fn run() {
             // sync to catch up on what arrived while the app was closed.
             watch::restart(app.handle());
             outbox::start(app.handle());
-            drafts::schedule(app.handle());
+            drafts::start(app.handle());
             schedule_link(app.handle());
             begin_sync(app.handle());
             Ok(())
