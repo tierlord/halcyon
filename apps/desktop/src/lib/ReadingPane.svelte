@@ -2,6 +2,7 @@
   import { onDestroy, untrack } from 'svelte'
   import * as api from './api'
   import { getBrandLogo, subscribeLogos } from './brandLogos'
+  import { formatSize } from './fileSize'
   import Icon from './Icon.svelte'
   import { keyHint, shortcutsEnabled } from './shortcuts.svelte'
   import { initials, longDate } from './format'
@@ -287,11 +288,6 @@
     }
   }
 
-  function formatSize(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`
-    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  }
 </script>
 
 <article class="pane" class:embedded onscroll={onPaneScroll}>

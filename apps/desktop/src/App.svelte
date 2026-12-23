@@ -645,6 +645,7 @@
       in_reply_to: null,
       references: [],
       reply_to_local_id: null,
+      attachments: [],
     })
   }
 
@@ -661,6 +662,7 @@
         in_reply_to: seed.draft.in_reply_to,
         references: seed.draft.references,
         reply_to_local_id: kind === 'forward' ? null : m.id,
+        attachments: seed.attachments,
       })
     } catch (e) {
       errors = [...errors, String(e)]

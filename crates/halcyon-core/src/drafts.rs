@@ -18,6 +18,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use crate::content;
+use crate::draft_files::OutgoingFile;
 use crate::imap::{self, Credentials};
 use crate::model::{Account, FolderRole};
 use crate::reply::{Recipient, parse_recipient};
@@ -176,8 +177,8 @@ impl Store {
     /// written in another program). The local draft takes over the server
     /// copy, so the next upload replaces it. Returns the local draft.
     ///
-    /// Drafts with attachments are refused: Halcyon cannot send attachments
-    /// yet, and replacing the server copy would delete them.
+    /// Its attachments and embedded pictures come along as files, because
+    /// replacing the server copy would delete them.
     pub fn adopt_server_draft(&self, message_id: i64, raw: &[u8], now: i64) -> Result<StoredDraft> {
         let message = self
             .message(message_id)?
@@ -198,13 +199,6 @@ impl Store {
             }
         }
         let content = content::parse(raw);
-        if !content.attachments.is_empty() {
-            return Err(Error::Other(
-                "Dieser Entwurf hat Anhänge oder Bilder. Halcyon kann sie noch nicht übernehmen; \
-                 bitte bearbeite ihn in dem Programm, in dem du ihn begonnen hast."
-                    .into(),
-            ));
-        }
         let recipients = |list: &[String]| -> Vec<Recipient> {
             list.iter().filter_map(|s| parse_recipient(s)).collect()
         };
@@ -219,6 +213,7 @@ impl Store {
             in_reply_to: header.in_reply_to.clone(),
             references: header.references.clone(),
             reply_to_local_id: None,
+            attachments: self.files_of_draft(raw, now)?,
         };
         self.conn.execute(
             "INSERT INTO drafts (account_id, draft, updated_at, upload_pending, server_message_id)
@@ -330,8 +325,9 @@ pub async fn upload(
     credentials: &Credentials,
     folder: &str,
     draft: &Draft,
+    files: &[OutgoingFile],
 ) -> Result<String> {
-    let (bytes, message_id) = send::build_draft(draft, account, SystemTime::now())?;
+    let (bytes, message_id) = send::build_draft(draft, files, account, SystemTime::now())?;
     let (mut session, _caps) = imap::login(&account.imap, credentials).await?;
     let appended = session
         .append(folder, Some("(\\Draft \\Seen)"), None, &bytes)
@@ -476,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_draft_with_attachments_is_left_alone() {
+    fn a_server_draft_keeps_its_attachments() {
         let (mut s, a, _) = store();
         let id = server_draft(&mut s, a);
         let raw = b"Subject: Angebot\r\nMIME-Version: 1.0\r\n\
@@ -484,8 +480,11 @@ mod tests {
             --b\r\nContent-Type: text/plain\r\n\r\nHallo\r\n\
             --b\r\nContent-Type: application/pdf; name=a.pdf\r\n\
             Content-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--b--\r\n";
-        assert!(s.adopt_server_draft(id, raw, 10).is_err());
-        assert!(s.drafts().unwrap().is_empty());
+        let d = s.adopt_server_draft(id, raw, 10).unwrap().draft;
+        assert_eq!(d.body.trim(), "Hallo");
+        assert_eq!(d.attachments[0].name, "a.pdf");
+        let files = s.outgoing_files(&d.attachments).unwrap();
+        assert_eq!(files[0].data.trim_ascii(), b"PDF");
     }
 
     #[test]

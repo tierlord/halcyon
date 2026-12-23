@@ -29,7 +29,8 @@
 - [x] IDLE für sofortige Zustellung
 - [x] SMTP-Versand mit „Senden rückgängig"
 - [x] Entwürfe (lokal gesichert, Kopie im Entwürfe-Ordner des Servers)
-- [ ] Anhänge senden, Signaturen, Formatierung
+- [x] Anhänge senden
+- [ ] Signaturen, Formatierung
 
 ## Einstellungen
 

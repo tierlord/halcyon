@@ -190,7 +190,9 @@ Die ausführliche Planung steht in [ROADMAP.md](ROADMAP.md).
 - [ ] Optionales KI-Paket (lokal)
 - [x] OAuth2 (Gmail, Microsoft); braucht eigene Client-IDs, siehe unten
 - [x] Entwürfe: lokal gesichert und als Kopie im Entwürfe-Ordner
-- [ ] Anhänge senden, Signaturen
+- [x] Anhänge senden (auswählen, hineinziehen, einfügen), mit Anhängen weiterleiten
+- [x] Adressvorschläge aus den eigenen Mails
+- [ ] Signaturen
 - [x] Verschlüsselte Datenbank (SQLCipher, Schlüssel im Schlüsselbund)
 - [x] Tägliche Sicherung, Wiederherstellungsschlüssel und Protokolldatei
 - [x] Fertige Pakete für Linux (.deb, AppImage); Flatpak offen

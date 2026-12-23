@@ -132,6 +132,10 @@ namespace inbox {{
     auto = create
     special_use = \\Sent
   }}
+  mailbox Drafts {{
+    auto = create
+    special_use = \\Drafts
+  }}
   mailbox Projekt {{
     auto = create
   }}
@@ -393,7 +397,7 @@ fn queue_mail(store: &Store, account: &Account, at: i64) -> i64 {
         body: "Text".into(),
         ..Default::default()
     };
-    let built = send::build(&draft, account, std::time::SystemTime::now()).unwrap();
+    let built = send::build(&draft, &[], account, std::time::SystemTime::now()).unwrap();
     // `created_at` is the real clock; the tests count from there.
     store.queue_outgoing(&draft, &built, at).unwrap()
 }
@@ -730,4 +734,46 @@ async fn an_unreachable_server_is_tried_for_days_a_refusal_is_final() {
     store.retry_outgoing(id, t).unwrap();
     outbox::step(&mut store, &Fixed, t, |_| {}).await.unwrap();
     assert_eq!(smtp.received.lock().unwrap().len(), 1);
+}
+
+/// A draft with a file goes to the server and comes back whole on a computer
+/// that has never seen it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_travels_with_its_attachment() {
+    let server = dovecot!(FULL);
+    let mut store = Store::open_in_memory().unwrap();
+    let account = add_account(&store, server.port, None);
+    full_sync(&mut store, &account).await.unwrap();
+    let data: Vec<u8> = (0..=255).cycle().take(3_000_000).collect();
+    let file = store
+        .add_draft_file("Übersicht.pdf", "application/pdf", &data, 1)
+        .unwrap();
+    let draft = Draft {
+        account_id: account.id,
+        subject: "Mit Datei".into(),
+        body: "Anbei".into(),
+        attachments: vec![file],
+        ..Default::default()
+    };
+    let files = store.outgoing_files(&draft.attachments).unwrap();
+    let folder_path = store.drafts_folder(account.id).unwrap().unwrap();
+    halcyon_core::drafts::upload(&account, &password(), &folder_path, &draft, &files)
+        .await
+        .unwrap();
+
+    let mut other = Store::open_in_memory().unwrap();
+    let account = add_account(&other, server.port, None);
+    full_sync(&mut other, &account).await.unwrap();
+    let drafts = folder(&other, &account, &folder_path);
+    let id = local_id(&other, drafts, "Mit Datei");
+    let uid = other.message(id).unwrap().unwrap().header.uid;
+    let raw = sync::download_message(&account, &password(), &folder_path, uid)
+        .await
+        .unwrap();
+    let back = other.adopt_server_draft(id, &raw, 1).unwrap().draft;
+    assert_eq!(back.body.trim(), "Anbei");
+    let files = other.outgoing_files(&back.attachments).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "Übersicht.pdf");
+    assert!(files[0].data == data);
 }

@@ -684,6 +684,17 @@ CREATE TRIGGER pending_ops_validity AFTER INSERT ON pending_ops BEGIN
     WHERE id = new.id;
 END;
 "#,
+    // 26: files attached to drafts and waiting mail (see `draft_files`).
+    // Drafts and outbox refer to them by id in their JSON.
+    r#"
+CREATE TABLE draft_files (
+    id        INTEGER PRIMARY KEY,
+    name      TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    data      BLOB NOT NULL,
+    added_at  INTEGER NOT NULL
+);
+"#,
 ];
 
 /// Result of looking up a domain in the persistent brand logo cache.
@@ -4841,7 +4852,7 @@ pub(crate) mod tests {
             body: "x".into(),
             ..Default::default()
         };
-        let built = crate::send::build(&draft, &a, std::time::SystemTime::now()).unwrap();
+        let built = crate::send::build(&draft, &[], &a, std::time::SystemTime::now()).unwrap();
 
         // Undo within the window returns the draft.
         let id = store.queue_outgoing(&draft, &built, 100).unwrap();

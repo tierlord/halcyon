@@ -9,6 +9,7 @@
 //! Queries that can take a moment (lists, search, cases, invoices) are
 //! therefore `async`; quick single-row writes stay plain.
 
+mod attach;
 mod clipboard;
 mod drafts;
 mod logfile;
@@ -35,6 +36,7 @@ use halcyon_core::model::{
     Account, AccountKind, AuthMethod, FolderRole, MessageSummary, ServerConfig,
 };
 use halcyon_core::oauth;
+use halcyon_core::reply::ReplyKind;
 use halcyon_core::secrets::{self, SecretKind};
 use halcyon_core::store::{CachedLogo, Store};
 use halcyon_core::sync::{self, SyncEvent};
@@ -54,6 +56,7 @@ struct AppState {
     watchers: watch::Watchers,
     outbox: outbox::Outbox,
     drafts: drafts::DraftSync,
+    dropped: attach::Dropped,
     closing: safety::Closing,
     logo_semaphore: tokio::sync::Semaphore,
     /// The case linker is running …
@@ -876,6 +879,8 @@ async fn trust_remote_sender(state: State<'_, AppState>, sender: String) -> CmdR
 struct ComposeSeed {
     account_id: i64,
     draft: halcyon_core::reply::DraftSeed,
+    /// The original's files, when forwarding.
+    attachments: Vec<halcyon_core::draft_files::DraftFile>,
 }
 
 /// Pre-fills a reply, reply-all or forward for a message.
@@ -883,13 +888,17 @@ struct ComposeSeed {
 async fn compose_reply(
     state: State<'_, AppState>,
     id: i64,
-    kind: halcyon_core::reply::ReplyKind,
+    kind: ReplyKind,
     utc_offset_minutes: i32,
 ) -> CmdResult<ComposeSeed> {
     let raw = raw_message(&state, id).await?;
     let text = content::parse(&raw).text.unwrap_or_default();
-    let (message, own) = {
+    let (message, own, attachments) = {
         let store = state.store.lock().map_err(err)?;
+        let attachments = match kind {
+            ReplyKind::Forward => store.files_to_forward(&raw, outbox::now()).map_err(err)?,
+            _ => Vec::new(),
+        };
         let message = store
             .message(id)
             .map_err(err)?
@@ -900,11 +909,12 @@ async fn compose_reply(
             .into_iter()
             .map(|a| a.email.to_lowercase())
             .collect();
-        (message, own)
+        (message, own, attachments)
     };
     Ok(ComposeSeed {
         account_id: message.account_id,
         draft: halcyon_core::reply::prepare(kind, &message.header, &text, &own, utc_offset_minutes),
+        attachments,
     })
 }
 
@@ -917,7 +927,7 @@ struct SendTicket {
 /// Builds the message and puts it into the outbox. It leaves after the undo
 /// window unless [`cancel_send`] takes it back.
 #[tauri::command]
-fn send_message(
+async fn send_message(
     app: AppHandle,
     state: State<'_, AppState>,
     draft: halcyon_core::send::Draft,
@@ -933,16 +943,15 @@ fn send_message(
     if account.smtp.is_none() {
         return Err("Für dieses Konto ist kein Postausgangsserver eingerichtet.".into());
     }
-    let built =
-        halcyon_core::send::build(&draft, &account, std::time::SystemTime::now()).map_err(|e| {
-            match e {
-                halcyon_core::Error::InvalidAddress(a) => format!("Ungültige Adresse: {a}"),
-                halcyon_core::Error::Other(m) if m == "no recipients" => {
-                    "Bitte mindestens einen Empfänger angeben.".into()
-                }
-                e => e.to_string(),
-            }
-        })?;
+    let files = store.outgoing_files(&draft.attachments).map_err(err)?;
+    let built = halcyon_core::send::build(&draft, &files, &account, std::time::SystemTime::now())
+        .map_err(|e| match e {
+        halcyon_core::Error::InvalidAddress(a) => format!("Ungültige Adresse: {a}"),
+        halcyon_core::Error::Other(m) if m == "no recipients" => {
+            "Bitte mindestens einen Empfänger angeben.".into()
+        }
+        e => e.to_string(),
+    })?;
     let send_after = outbox::now() + outbox::UNDO_SECONDS;
     let id = store
         .queue_outgoing(&draft, &built, send_after)
@@ -2081,6 +2090,7 @@ pub fn run() {
                 watchers: watch::Watchers::default(),
                 outbox: outbox::Outbox::default(),
                 drafts: drafts::DraftSync::default(),
+                dropped: attach::Dropped::default(),
                 closing: safety::Closing::default(),
                 logo_semaphore: tokio::sync::Semaphore::new(4),
                 linking: AtomicBool::new(false),
@@ -2104,6 +2114,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 safety::close_requested(window, api);
+            }
+            if let tauri::WindowEvent::DragDrop(event) = event {
+                attach::on_drag(window, event);
             }
         })
         .setup(|app| {
@@ -2185,6 +2198,9 @@ pub fn run() {
             restore_turn,
             mask_message_preview,
             messages_by_ids,
+            attach::attach_file,
+            attach::attach_dropped,
+            attach::known_addresses,
             drafts::save_draft,
             drafts::discard_draft,
             drafts::drafts,
