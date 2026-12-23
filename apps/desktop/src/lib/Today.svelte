@@ -199,9 +199,9 @@
     void toggleCard(item)
   }
 
-  function dismissCard(item: ForYouItem) {
+  function dismissCard(item: ForYouItem, label?: string) {
     if (expandedKey === item.key) expandedKey = null
-    ondismiss(item.dismissal)
+    ondismiss(item.dismissal, label)
   }
 
   // ----- Orders strip ----------------------------------------------------------
@@ -613,13 +613,18 @@
                       {expanded ? 'Zuklappen' : 'Ansehen'}
                     </button>
                   {/if}
-                  {#if item.caseId != null}
-                    <button type="button" class="btn quiet" onclick={() => dismissCard(item)}>
-                      <Icon name="check" size={15} /> Ist erledigt
-                    </button>
-                  {:else if item.sourceId != null}
+                  {#if item.kind === 'anomaly'}
                     <button type="button" class="btn quiet" onclick={() => dismissCard(item)}>
                       Verstanden
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn quiet"
+                      title="Als erledigt markieren, die Mail bleibt erhalten"
+                      onclick={() => dismissCard(item, 'Als erledigt markiert')}
+                    >
+                      <Icon name="check" size={15} /> Erledigt
                     </button>
                   {/if}
                 </div>

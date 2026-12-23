@@ -16,6 +16,9 @@ use crate::store::{SUMMARY_SELECT, Store, summary_from_row, unix_now};
 
 /// Key of the one-time pass in `meta`.
 const META_BACKFILL: &str = "phishing_backfill_v1";
+/// Key of [`Store::recheck_senders`] in `meta`. Raise the number when the
+/// reading of `Authentication-Results` changes.
+const META_SENDER_RECHECK: &str = "sender_recheck_v1";
 /// The one-time pass assesses mail of this many days.
 pub const BACKFILL_DAYS: i64 = 90;
 /// ... at most this many mails (newest first), so a huge mailbox does not
@@ -379,6 +382,51 @@ impl Store {
             Ok(report)
         })?;
         Ok(Some(report))
+    }
+
+    /// One-time pass: reads the receiving server's verdict on the sender again
+    /// from the stored originals of unverified mail, because older versions
+    /// missed some of them. Returns how many mails are verified now. Mail
+    /// without a stored original is read again when it is opened.
+    pub fn recheck_senders(&mut self, now: i64) -> Result<usize> {
+        if self.meta(META_SENDER_RECHECK)?.is_some() {
+            return Ok(0);
+        }
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id FROM messages m JOIN message_bodies b ON b.message_id = m.id
+                 WHERE m.dmarc_pass = 0",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        // Unpacking takes a while; only the few hits below need the lock.
+        let mut verified = Vec::new();
+        for id in ids {
+            // One damaged original must not stop the pass at every start.
+            let raw = match self.body(id) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(id, error = %e, "stored mail cannot be read");
+                    continue;
+                }
+            };
+            if crate::imap::parse_header_block(&raw).dmarc_pass {
+                let content = crate::content::parse(&raw);
+                verified.push((id, content.text, content.html));
+            }
+        }
+        self.in_transaction(|store| {
+            for (id, text, html) in &verified {
+                store
+                    .conn
+                    .execute("UPDATE messages SET dmarc_pass = 1 WHERE id = ?1", [id])?;
+                assess_with_body(&store.conn, *id, text.as_deref(), html.as_deref())?;
+            }
+            store.set_meta(META_SENDER_RECHECK, &now.to_string())
+        })?;
+        Ok(verified.len())
     }
 
     /// Mail flagged since `since` (Unix seconds), newest first.
@@ -995,6 +1043,24 @@ mod tests {
         // It can be taken back.
         fx.store.set_phishing_acknowledged(id, false).unwrap();
         assert!(!fx.msg(id).phishing.acknowledged);
+    }
+
+    #[test]
+    fn senders_an_older_version_missed_are_verified_once() {
+        let mut fx = Fx::new();
+        let id = fx.add("a@x", "Shop", "info@shop.example", "Rechnung", true);
+        fx.html_body(id, "<p>Hallo</p>");
+        let forged = fx.add("b@x", "Shop", "info@shop.example", "Rechnung", false);
+        fx.html_body(forged, "<p>Hallo</p>");
+        fx.store
+            .conn
+            .execute("UPDATE messages SET dmarc_pass = 0", [])
+            .unwrap();
+
+        assert_eq!(fx.store.recheck_senders(NOW).unwrap(), 1);
+        assert!(fx.msg(id).header.dmarc_pass);
+        assert!(!fx.msg(forged).header.dmarc_pass);
+        assert_eq!(fx.store.recheck_senders(NOW).unwrap(), 0);
     }
 
     #[test]

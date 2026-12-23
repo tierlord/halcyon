@@ -45,8 +45,9 @@ export function initials(name: string | null, addr: string | null): string {
   const source = (name ?? addr ?? '?').trim()
   const words = source.split(/\s+/).filter((w) => /\p{L}/u.test(w))
   const significant = words.filter((w, i) => i === 0 || !INITIAL_STOP_WORDS.has(w.toLowerCase()))
-  if (significant.length >= 2) return (significant[0][0] + significant[1][0]).toUpperCase()
-  return (significant[0]?.[0] ?? source[0] ?? '?').toUpperCase()
+  // The first letter, not the first character: names come as "„Max" or "🎁Shop".
+  const letters = significant.slice(0, 2).map((w) => w.match(/\p{L}/u)?.[0] ?? '')
+  return (letters.join('') || [...source][0] || '?').toUpperCase()
 }
 
 /** Short label for an account, e.g. "example.org". */
