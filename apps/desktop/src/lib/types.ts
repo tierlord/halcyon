@@ -212,6 +212,8 @@ export type LiveState =
   | { state: 'push'; email: string }
   | { state: 'polling'; email: string }
   | { state: 'offline'; email: string; error: string }
+  /** The server refuses the password; Halcyon stopped trying. */
+  | { state: 'refused'; email: string; error: string }
 
 export interface Recipient {
   name: string | null

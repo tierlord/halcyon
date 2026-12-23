@@ -34,9 +34,60 @@ const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// The first full sync of a new account is still creating its folders.
 const FIRST_SYNC_WAIT: Duration = Duration::from_secs(15);
 
+/// So many refused logins in a row mean that the password is wrong. Asking
+/// again and again changes nothing, and some providers lock the account for
+/// it. Not at the first one: servers also refuse while they have trouble.
+const REFUSALS_UNTIL_STOP: u32 = 3;
+
 #[derive(Default)]
 pub struct Watchers {
     tasks: Mutex<HashMap<i64, JoinHandle<()>>>,
+    refusals: Mutex<HashMap<i64, Refusals>>,
+}
+
+/// Refused logins of an account since the last successful one.
+#[derive(Clone, Debug, Default)]
+struct Refusals {
+    count: u32,
+    error: String,
+}
+
+impl Watchers {
+    /// Takes in how a login went. Anything but success or a refusal (no
+    /// network, a busy server) says nothing about the password.
+    pub fn login_result<T>(&self, account_id: i64, result: &halcyon_core::Result<T>) {
+        let Ok(mut refusals) = self.refusals.lock() else {
+            return;
+        };
+        match result {
+            Ok(_) => {
+                refusals.remove(&account_id);
+            }
+            Err(halcyon_core::Error::Auth(error)) => {
+                let entry = refusals.entry(account_id).or_default();
+                entry.count += 1;
+                entry.error.clone_from(error);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The server's answer if it refuses this account's password for good.
+    pub fn locked_out(&self, account_id: i64) -> Option<String> {
+        self.refusals
+            .lock()
+            .ok()?
+            .get(&account_id)
+            .filter(|r| r.count >= REFUSALS_UNTIL_STOP)
+            .map(|r| r.error.clone())
+    }
+
+    /// The account was saved with working settings: start afresh.
+    pub fn forgive(&self, account_id: i64) {
+        if let Ok(mut refusals) = self.refusals.lock() {
+            refusals.remove(&account_id);
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -48,6 +99,8 @@ pub enum LiveState {
     Polling { email: String },
     /// Not connected; retrying.
     Offline { email: String, error: String },
+    /// The server refuses the password; waiting for the user.
+    Refused { email: String, error: String },
 }
 
 /// A watcher is syncing an account right now (for the sidebar animation).
@@ -91,6 +144,19 @@ pub fn restart(app: &AppHandle) {
 async fn watch(app: AppHandle, account: Account) {
     let mut backoff = BACKOFF_START;
     loop {
+        // Checked before connecting, so that neither a new network nor
+        // waking up tries a refused password again.
+        if let Some(error) = app.state::<AppState>().watchers.locked_out(account.id) {
+            tracing::warn!(account = account.id, error, "login refused, waiting");
+            let _ = app.emit(
+                "live",
+                LiveState::Refused {
+                    email: account.email.clone(),
+                    error,
+                },
+            );
+            return;
+        }
         let started = std::time::Instant::now();
         let error = match watch_connected(&app, &account).await {
             Ok(()) => "Verbindung beendet".to_string(),
@@ -107,6 +173,15 @@ async fn watch(app: AppHandle, account: Account) {
                 error,
             },
         );
+        // No pause before saying that the password is refused.
+        if app
+            .state::<AppState>()
+            .watchers
+            .locked_out(account.id)
+            .is_some()
+        {
+            continue;
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
@@ -118,9 +193,11 @@ async fn watch_connected(app: &AppHandle, account: &Account) -> Result<(), Strin
         .await
         .map_err(|e| e.to_string())?;
 
-    let (mut session, caps) = imap::login(&account.imap, &credentials)
-        .await
-        .map_err(|e| e.to_string())?;
+    let login = imap::login(&account.imap, &credentials).await;
+    app.state::<AppState>()
+        .watchers
+        .login_result(account.id, &login);
+    let (mut session, caps) = login.map_err(|e| e.to_string())?;
     let db_path = app.state::<AppState>().db_path.clone();
     let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
 
@@ -140,7 +217,12 @@ async fn watch_connected(app: &AppHandle, account: &Account) -> Result<(), Strin
     let mut inbox_due = true;
     let mut last_inbox = std::time::Instant::now();
     let mut last_scan: Option<std::time::Instant> = None;
+    // The inbox as the last sync found it.
+    let mut seen = sync::Seen::default();
+    // Whether the last sync only ran because the inbox had changed meanwhile.
+    let mut caught_up = false;
     loop {
+        let mut left_inbox = false;
         let activity = |active| {
             let _ = app.emit(
                 "activity",
@@ -158,6 +240,8 @@ async fn watch_connected(app: &AppHandle, account: &Account) -> Result<(), Strin
             activity(false);
             match synced.map_err(|e| e.to_string())? {
                 Some(report) => {
+                    seen = report.seen;
+                    left_inbox = true;
                     crate::report_refused(app, &account.email, report.changes_refused);
                     // Notify before `changed` starts the linker: its filing
                     // pass may mark order or invoice mail read, and the
@@ -194,11 +278,26 @@ async fn watch_connected(app: &AppHandle, account: &Account) -> Result<(), Strin
                 report.removed + report.flags_updated,
             );
             last_scan = Some(std::time::Instant::now());
-            // Back to the inbox for IDLE.
-            if let Some(path) = sync::inbox_path(&store, account.id).map_err(|e| e.to_string())? {
-                session.examine(&path).await.map_err(|e| e.to_string())?;
+            left_inbox = true;
+        }
+
+        // Back to the inbox for IDLE, and at once through the loop again if
+        // mail arrived there meanwhile. Only once in a row: a server whose
+        // numbers never settle would otherwise be asked without a pause.
+        if left_inbox
+            && caps.idle
+            && let Some(path) = sync::inbox_path(&store, account.id).map_err(|e| e.to_string())?
+        {
+            let moved_on = sync::return_to_inbox(&mut session, &path, seen)
+                .await
+                .map_err(|e| e.to_string())?;
+            if moved_on && !caught_up {
+                caught_up = true;
+                inbox_due = true;
+                continue;
             }
         }
+        caught_up = false;
 
         if caps.idle {
             let (s, has_news) = sync::idle_wait(session, OTHER_FOLDERS)
@@ -311,4 +410,37 @@ fn sender(m: &MessageSummary) -> String {
         .clone()
         .or_else(|| m.header.from_addr.clone())
         .unwrap_or_else(|| "Unbekannt".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use halcyon_core::{Error, Result};
+
+    #[test]
+    fn only_repeated_refusals_stop_the_logins() {
+        let watchers = Watchers::default();
+        let refused = || -> Result<()> { Err(Error::Auth("falsches Passwort".into())) };
+        let offline = || -> Result<()> { Err(Error::Other("keine Verbindung".into())) };
+
+        for _ in 0..10 {
+            watchers.login_result(1, &offline());
+        }
+        watchers.login_result(1, &refused());
+        watchers.login_result(1, &refused());
+        assert_eq!(watchers.locked_out(1), None);
+        // A success in between: the password is fine.
+        watchers.login_result(1, &Ok(()));
+        for _ in 0..2 {
+            watchers.login_result(1, &refused());
+            watchers.login_result(1, &offline());
+        }
+        assert_eq!(watchers.locked_out(1), None);
+        watchers.login_result(1, &refused());
+        assert_eq!(watchers.locked_out(1).as_deref(), Some("falsches Passwort"));
+        assert_eq!(watchers.locked_out(2), None);
+
+        watchers.forgive(1);
+        assert_eq!(watchers.locked_out(1), None);
+    }
 }

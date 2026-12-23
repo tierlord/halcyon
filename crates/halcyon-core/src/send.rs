@@ -6,10 +6,12 @@
 //! That makes "undo send" possible and guarantees that what lands in the
 //! sent folder is what the recipients got.
 
+use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime};
 
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, Mechanism};
+use lettre::transport::smtp::extension::ClientId;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 
@@ -153,10 +155,18 @@ fn build_unchecked(draft: &Draft, account: &Account, date: SystemTime) -> Result
     let wire = make(false)?;
     let record = make(true)?;
     let envelope = wire.envelope();
+    let mut bytes = wire.formatted();
+    if draft.to.is_empty() && draft.cc.is_empty() {
+        // Without any visible recipient some servers add an "Apparently-To"
+        // that gives the hidden ones away, and spam filters count a missing
+        // `To` against the mail. An empty group (RFC 5322, 3.4) avoids both.
+        // Not in the copy, which shows the real recipients in `Bcc`.
+        bytes.splice(0..0, *b"To: undisclosed-recipients:;\r\n");
+    }
     Ok(Built {
         envelope_from: envelope.from().map(|a| a.to_string()).unwrap_or_default(),
         envelope_to: envelope.to().iter().map(|a| a.to_string()).collect(),
-        wire: wire.formatted(),
+        wire: bytes,
         record: record.formatted(),
         message_id,
     })
@@ -192,6 +202,9 @@ fn transport(
     }
     .map_err(|e| Error::Tls(e.to_string()))?
     .port(server.port)
+    // Otherwise lettre greets with this computer's name, which then stands in
+    // the `Received` header every recipient can read.
+    .hello_name(ClientId::Ipv4(Ipv4Addr::LOCALHOST))
     .timeout(Some(SMTP_TIMEOUT));
     let builder = match credentials {
         Some(Credentials::Password(pw)) => {
@@ -272,9 +285,11 @@ pub async fn file_sent_copy(
     // An earlier attempt may have got through although its answer did not, and
     // some providers file sent mail themselves.
     session.examine(sent_folder).await?;
-    let there = session
-        .uid_search(format!("HEADER Message-ID \"<{message_id}>\""))
-        .await?;
+    let there = imap::search(
+        &mut session,
+        &format!("HEADER Message-ID \"<{message_id}>\""),
+    )
+    .await?;
     if !there.is_empty() {
         let _ = session.logout().await;
         return Ok(false);
@@ -312,6 +327,25 @@ mod tests {
             name: name.map(str::to_string),
             address: address.into(),
         }
+    }
+
+    #[test]
+    fn hidden_recipients_leave_a_neutral_to() {
+        let draft = Draft {
+            account_id: 1,
+            bcc: vec![rcpt(None, "geheim@example.org")],
+            subject: "Einladung".into(),
+            body: "Hallo".into(),
+            ..Draft::default()
+        };
+        let built = build(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let wire = String::from_utf8(built.wire).unwrap();
+        assert!(wire.starts_with("To: undisclosed-recipients:;\r\n"));
+        assert!(!wire.contains("geheim@example.org"));
+        assert_eq!(built.envelope_to, ["geheim@example.org"]);
+        let record = String::from_utf8(built.record).unwrap();
+        assert!(record.contains("Bcc: geheim@example.org"));
+        assert!(!record.contains("undisclosed"));
     }
 
     #[test]

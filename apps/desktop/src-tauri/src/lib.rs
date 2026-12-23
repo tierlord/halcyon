@@ -552,6 +552,7 @@ async fn save_account(
 
     // The new or changed account gets a live watcher, and a first sync
     // creates its folders.
+    state.watchers.forgive(saved.id);
     watch::restart(&app);
     begin_sync(&app);
     Ok(saved)
@@ -707,6 +708,14 @@ async fn run_sync(app: &AppHandle, db_path: &std::path::Path) -> usize {
             _ => {}
         })
         .await;
+        // Asked for by the user, so it runs with a refused password too. If
+        // the server takes it again, live mail comes back as well.
+        let watchers = &app.state::<AppState>().watchers;
+        let was_locked_out = watchers.locked_out(account.id).is_some();
+        watchers.login_result(account.id, &result);
+        if was_locked_out && result.is_ok() {
+            watch::restart(app);
+        }
         match result {
             Ok(report) => {
                 total_new += report.new_messages;
@@ -1247,6 +1256,12 @@ async fn run_flush(app: &AppHandle) {
         {
             continue;
         }
+        // The change stays queued; every click would be one more refused
+        // login.
+        let watchers = &app.state::<AppState>().watchers;
+        if watchers.locked_out(account.id).is_some() {
+            continue;
+        }
         let credentials = match oauth::imap_credentials(&account).await {
             Ok(c) => c,
             Err(e) => {
@@ -1261,6 +1276,7 @@ async fn run_flush(app: &AppHandle) {
             sent
         }
         .await;
+        watchers.login_result(account.id, &result);
         match result {
             Ok(done) => report_refused(app, &account.email, done.refused),
             Err(e) => report(&account.email, e.to_string()),

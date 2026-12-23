@@ -359,9 +359,7 @@ pub async fn remove_from_server(
             done.push(id.clone());
             continue;
         }
-        let uids = session
-            .uid_search(format!("HEADER Message-ID \"<{id}>\""))
-            .await?;
+        let uids = imap::search(&mut session, &format!("HEADER Message-ID \"<{id}>\"")).await?;
         if !uids.is_empty() {
             let set = crate::sync::uid_set(&uids.into_iter().collect::<Vec<_>>());
             crate::sync::delete_uids(&mut session, &caps, &set).await?;

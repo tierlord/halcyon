@@ -1,5 +1,6 @@
 //! IMAP connections: TLS / STARTTLS setup, login and header parsing.
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
@@ -7,8 +8,13 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_imap::types::{Fetch, Flag, NameAttribute};
+use async_imap::error::Error as ImapError;
+use async_imap::imap_proto::{
+    AttributeValue, MailboxDatum, MessageSection, Response, SectionPath, Status,
+};
+use async_imap::types::{Flag, NameAttribute};
 use async_imap::{Authenticator, Client, Session};
+use chrono::DateTime;
 use mail_parser::{Address, AddressList, MessageParser};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -17,6 +23,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::model::{AuthMethod, FolderRole, MessageHeader, Security, ServerConfig};
+use crate::sync::uid_set;
 use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -304,7 +311,7 @@ async fn authenticate(
         (AuthMethod::Password, Credentials::Password(pw)) => client
             .login(&server.username, pw)
             .await
-            .map_err(|(e, _)| Error::Auth(e.to_string()))?,
+            .map_err(|(e, _)| login_error(e))?,
         (AuthMethod::OAuth2, Credentials::OAuth2(token)) => client
             .authenticate(
                 "XOAUTH2",
@@ -314,7 +321,7 @@ async fn authenticate(
                 },
             )
             .await
-            .map_err(|(e, _)| Error::Auth(e.to_string()))?,
+            .map_err(|(e, _)| login_error(e))?,
         _ => {
             return Err(Error::Auth(
                 "credentials do not match the account's authentication method".into(),
@@ -323,6 +330,231 @@ async fn authenticate(
     };
     let caps = Capabilities::from_server(&session.capabilities().await?);
     Ok((session, caps))
+}
+
+/// Tells a refused login from one that never got an answer. Only the first
+/// says something about the password; a lost connection or a server that is
+/// busy must not make anyone type it again.
+fn login_error(e: ImapError) -> Error {
+    // RFC 5530: the login may well be right, just not now.
+    const LATER: [&str; 4] = ["[UNAVAILABLE]", "[INUSE]", "[SERVERBUG]", "[LIMIT]"];
+    match e {
+        ImapError::No(text) | ImapError::Bad(text) => {
+            let upper = text.to_ascii_uppercase();
+            if LATER.iter().any(|code| upper.contains(code)) {
+                Error::Other(format!("the server takes no login right now: {text}"))
+            } else {
+                Error::Auth(text)
+            }
+        }
+        e => Error::Imap(e),
+    }
+}
+
+/// Runs a command, hands every untagged response to `on_response` and
+/// reports a refusal (`NO`, `BAD`) as an error. async-imap's own FETCH,
+/// STORE, SEARCH, LIST and EXPUNGE end quietly on a refusal, which looks
+/// like success with an empty answer.
+async fn run_checked(
+    session: &mut ImapSession,
+    command: &str,
+    mut on_response: impl FnMut(&Response<'_>),
+) -> Result<()> {
+    let id = session.run_command(command).await?;
+    while let Some(response) = session.read_response().await? {
+        match response.parsed() {
+            Response::Done {
+                tag,
+                status,
+                outcome,
+            } if *tag == id => {
+                let text = outcome.information.as_deref().unwrap_or_default();
+                return match status {
+                    Status::Ok => Ok(()),
+                    Status::No => Err(ImapError::No(text.to_string()).into()),
+                    Status::Bad => Err(ImapError::Bad(text.to_string()).into()),
+                    _ => Err(ImapError::ConnectionLost.into()),
+                };
+            }
+            other => on_response(other),
+        }
+    }
+    Err(ImapError::ConnectionLost.into())
+}
+
+/// Whether the server answered and refused (`NO`, `BAD`), as opposed to a
+/// connection that broke: only a refusal says something about the command.
+pub(crate) fn is_refusal(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Imap(
+            ImapError::No(_) | ImapError::Bad(_) | ImapError::Validate(_) | ImapError::Append
+        )
+    )
+}
+
+/// `UID SEARCH` in the selected mailbox.
+pub(crate) async fn search(session: &mut ImapSession, query: &str) -> Result<HashSet<u32>> {
+    let mut found = HashSet::new();
+    run_checked(session, &format!("UID SEARCH {query}"), |r| {
+        if let Response::MailboxData(MailboxDatum::Search(uids)) = r {
+            found.extend(uids);
+        }
+    })
+    .await?;
+    Ok(found)
+}
+
+/// `UID STORE`, e.g. with `+FLAGS.SILENT (\Seen)`.
+pub(crate) async fn store_flags(session: &mut ImapSession, uids: &str, change: &str) -> Result<()> {
+    run_checked(session, &format!("UID STORE {uids} {change}"), |_| {}).await
+}
+
+/// Removes messages marked as deleted: those of a UID set (UIDPLUS), or all.
+pub(crate) async fn expunge(session: &mut ImapSession, uids: Option<&str>) -> Result<()> {
+    let command = match uids {
+        Some(uids) => format!("UID EXPUNGE {uids}"),
+        None => "EXPUNGE".to_string(),
+    };
+    run_checked(session, &command, |_| {}).await
+}
+
+/// What a `FETCH` response says about one message.
+#[derive(Debug, Default)]
+pub(crate) struct Fetched {
+    pub uid: u32,
+    /// As stored by Halcyon (see [`flag_name`]).
+    pub flags: Vec<String>,
+    pub size: Option<u32>,
+    date: Option<i64>,
+    header: Option<Vec<u8>>,
+    body: Option<Vec<u8>>,
+}
+
+impl Fetched {
+    fn from_attributes(attributes: &[AttributeValue<'_>]) -> Option<Self> {
+        let mut message = Fetched::default();
+        for attribute in attributes {
+            match attribute {
+                AttributeValue::Uid(uid) => message.uid = *uid,
+                AttributeValue::Flags(flags) => {
+                    message.flags = flags
+                        .iter()
+                        .filter_map(|f| flag_name(&Flag::from(f.as_ref())))
+                        .collect();
+                }
+                AttributeValue::Rfc822Size(size) => message.size = Some(*size),
+                AttributeValue::InternalDate(date) => {
+                    message.date = DateTime::parse_from_str(date.trim(), "%d-%b-%Y %H:%M:%S %z")
+                        .ok()
+                        .map(|d| d.timestamp());
+                }
+                AttributeValue::BodySection {
+                    section: Some(SectionPath::Full(MessageSection::Header)),
+                    data,
+                    ..
+                } => message.header = data.as_ref().map(|d| d.to_vec()),
+                AttributeValue::BodySection {
+                    section: None,
+                    data,
+                    ..
+                } => message.body = data.as_ref().map(|d| d.to_vec()),
+                _ => {}
+            }
+        }
+        // Without a UID it is a notice about some other message.
+        (message.uid != 0).then_some(message)
+    }
+}
+
+/// `UID FETCH`. Servers answer `NO` when they cannot read one of the
+/// messages, often after delivering the others, so what did arrive comes
+/// along with the refusal.
+pub(crate) async fn fetch(
+    session: &mut ImapSession,
+    uids: &str,
+    query: &str,
+) -> Result<(Vec<Fetched>, Option<Error>)> {
+    let mut messages = Vec::new();
+    let done = run_checked(session, &format!("UID FETCH {uids} {query}"), |r| {
+        if let Response::Fetch(_, attributes) = r {
+            messages.extend(Fetched::from_attributes(attributes));
+        }
+    })
+    .await;
+    match done {
+        Ok(()) => Ok((messages, None)),
+        Err(e) if is_refusal(&e) => Ok((messages, Some(e))),
+        Err(e) => Err(e),
+    }
+}
+
+/// So many refusals in a row are not about damaged messages any more.
+const GIVE_UP_AFTER: usize = 20;
+
+/// Fetches messages although the server may choke on some of them: after a
+/// refusal the missing ones are asked for one by one, so that a single
+/// damaged message does not hide the others. Those the server still refuses
+/// are left out. `complete` tells whether a response has what was asked for;
+/// servers mix in notices about changed flags.
+async fn fetch_each(
+    session: &mut ImapSession,
+    uids: &[u32],
+    query: &str,
+    complete: fn(&Fetched) -> bool,
+) -> Result<Vec<Fetched>> {
+    let (mut messages, refusal) = fetch(session, &uid_set(uids), query).await?;
+    messages.retain(complete);
+    if refusal.is_none() {
+        return Ok(messages);
+    }
+    let there: HashSet<u32> = messages.iter().map(|m| m.uid).collect();
+    let mut refused_in_a_row = 0;
+    for uid in uids.iter().filter(|uid| !there.contains(uid)) {
+        let refusal = if uids.len() == 1 {
+            // Just asked for exactly this one.
+            refusal.as_ref().map(ToString::to_string)
+        } else {
+            let (single, refusal) = fetch(session, &uid.to_string(), query).await?;
+            messages.extend(single.into_iter().filter(complete));
+            match refusal {
+                Some(e) if refused_in_a_row + 1 >= GIVE_UP_AFTER => return Err(e),
+                refusal => refusal.map(|e| e.to_string()),
+            }
+        };
+        match refusal {
+            Some(error) => {
+                tracing::warn!(uid, error, "the server cannot deliver a message");
+                refused_in_a_row += 1;
+            }
+            None => refused_in_a_row = 0,
+        }
+    }
+    Ok(messages)
+}
+
+/// Fetches flags, size and the header fields Halcyon keeps.
+pub(crate) async fn fetch_headers(
+    session: &mut ImapSession,
+    uids: &[u32],
+) -> Result<Vec<MessageHeader>> {
+    let query =
+        format!("(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])");
+    let messages = fetch_each(session, uids, &query, |m| m.size.is_some()).await?;
+    Ok(messages.into_iter().map(header_from_fetched).collect())
+}
+
+/// Downloads complete messages (`BODY.PEEK[]`, which leaves them unread) of
+/// the selected mailbox. Messages the server cannot deliver are missing.
+pub(crate) async fn fetch_bodies(
+    session: &mut ImapSession,
+    uids: &[u32],
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    let messages = fetch_each(session, uids, BODY_QUERY, |m| m.body.is_some()).await?;
+    Ok(messages
+        .into_iter()
+        .filter_map(|m| Some((m.uid, m.body?)))
+        .collect())
 }
 
 /// Tries to log in with the given settings and logs out again.
@@ -334,20 +566,20 @@ pub async fn probe(server: &ServerConfig, credentials: &Credentials) -> Result<C
     Ok(caps)
 }
 
-/// Downloads complete messages (`BODY.PEEK[]`, which leaves them unread) for
-/// the given UIDs of the currently selected mailbox.
-pub async fn fetch_raw(session: &mut ImapSession, uids: &str) -> Result<Vec<(u32, Vec<u8>)>> {
-    use futures::TryStreamExt;
+const BODY_QUERY: &str = "(UID BODY.PEEK[])";
 
-    let fetches: Vec<_> = session
-        .uid_fetch(uids, "(UID BODY.PEEK[])")
-        .await?
-        .try_collect()
-        .await?;
-    Ok(fetches
-        .iter()
-        .filter_map(|f| Some((f.uid?, f.body()?.to_vec())))
-        .collect())
+/// Downloads one complete message of the selected mailbox; `None` if it is
+/// gone. A refusal is an error here: someone is waiting for this message.
+pub(crate) async fn fetch_body(session: &mut ImapSession, uid: u32) -> Result<Option<Vec<u8>>> {
+    let (messages, refusal) = fetch(session, &uid.to_string(), BODY_QUERY).await?;
+    let body = messages
+        .into_iter()
+        .filter(|m| m.uid == uid)
+        .find_map(|m| m.body);
+    match (body, refusal) {
+        (None, Some(e)) => Err(e),
+        (body, _) => Ok(body),
+    }
 }
 
 /// A folder as reported by `LIST`.
@@ -360,60 +592,49 @@ pub struct RemoteFolder {
 }
 
 pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<RemoteFolder>> {
-    use futures::TryStreamExt;
+    let mut folders = Vec::new();
+    run_checked(session, "LIST \"\" \"*\"", |r| {
+        if let Response::MailboxData(MailboxDatum::List(entry)) = r {
+            let delimiter = entry.delimiter.as_deref();
+            folders.push(RemoteFolder {
+                path: entry.name.to_string(),
+                delimiter: delimiter.map(str::to_string),
+                role: folder_role(&entry.name_attributes, &entry.name, delimiter),
+                selectable: !entry.name_attributes.contains(&NameAttribute::NoSelect),
+            });
+        }
+    })
+    .await?;
+    Ok(folders)
+}
 
-    let names: Vec<_> = session
-        .list(Some(""), Some("*"))
-        .await?
-        .try_collect()
-        .await?;
-    Ok(names
+fn folder_role(
+    attributes: &[NameAttribute<'_>],
+    name: &str,
+    delimiter: Option<&str>,
+) -> Option<FolderRole> {
+    attributes
         .iter()
-        .map(|n| {
-            let attrs = n.attributes();
-            let selectable = !attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect));
-            let role = attrs
-                .iter()
-                .find_map(|a| match a {
-                    NameAttribute::Sent => Some(FolderRole::Sent),
-                    NameAttribute::Drafts => Some(FolderRole::Drafts),
-                    NameAttribute::Trash => Some(FolderRole::Trash),
-                    NameAttribute::Junk => Some(FolderRole::Junk),
-                    NameAttribute::Archive => Some(FolderRole::Archive),
-                    NameAttribute::All => Some(FolderRole::All),
-                    NameAttribute::Flagged => Some(FolderRole::Flagged),
-                    _ => None,
-                })
-                .or_else(|| FolderRole::guess_from_name(n.name(), n.delimiter()));
-            RemoteFolder {
-                path: n.name().to_string(),
-                delimiter: n.delimiter().map(str::to_string),
-                role,
-                selectable,
-            }
+        .find_map(|a| match a {
+            NameAttribute::Sent => Some(FolderRole::Sent),
+            NameAttribute::Drafts => Some(FolderRole::Drafts),
+            NameAttribute::Trash => Some(FolderRole::Trash),
+            NameAttribute::Junk => Some(FolderRole::Junk),
+            NameAttribute::Archive => Some(FolderRole::Archive),
+            NameAttribute::All => Some(FolderRole::All),
+            NameAttribute::Flagged => Some(FolderRole::Flagged),
+            _ => None,
         })
-        .collect())
+        .or_else(|| FolderRole::guess_from_name(name, delimiter))
 }
 
-/// Builds a [`MessageHeader`] from a `FETCH` response that contains
-/// `UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (...)]`.
-pub fn header_from_fetch(fetch: &Fetch) -> Option<MessageHeader> {
-    let uid = fetch.uid?;
-    let flags = fetch.flags().filter_map(|f| flag_name(&f)).collect();
-    let raw = fetch.header().unwrap_or_default();
-    let mut header = parse_header_block(raw);
-    header.uid = uid;
-    header.flags = flags;
-    header.size = fetch.size;
-    if header.date.is_none() {
-        header.date = fetch.internal_date().map(|d| d.timestamp());
-    }
-    Some(header)
-}
-
-/// The flags of a `FETCH` response as stored by Halcyon.
-pub fn flag_names(fetch: &Fetch) -> Vec<String> {
-    fetch.flags().filter_map(|f| flag_name(&f)).collect()
+fn header_from_fetched(message: Fetched) -> MessageHeader {
+    let mut header = parse_header_block(message.header.as_deref().unwrap_or_default());
+    header.uid = message.uid;
+    header.flags = message.flags;
+    header.size = message.size;
+    header.date = header.date.or(message.date);
+    header
 }
 
 /// Whether a `SELECT` response allows client-defined keywords: the server
