@@ -231,6 +231,15 @@ export interface Draft {
   in_reply_to: string | null
   references: string[]
   reply_to_local_id: number | null
+  attachments: DraftFile[]
+}
+
+/** A file attached to a draft; its content is in the store. */
+export interface DraftFile {
+  id: number
+  name: string
+  mime_type: string
+  size: number
 }
 
 /** A saved draft (mirrors halcyon_core::drafts::StoredDraft). */

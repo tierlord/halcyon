@@ -80,7 +80,18 @@ pub fn start(app: &AppHandle) {
     {
         tracing::warn!(error = %e, "cannot queue interrupted drafts");
     }
+    // No editor is open yet, so nothing unsaved can lose its files.
+    drop_unused_files(app, outbox::now());
     schedule(app);
+}
+
+/// Cleans up files added before `before` that no draft or waiting mail has.
+pub fn drop_unused_files(app: &AppHandle, before: i64) {
+    if let Ok(store) = app.state::<AppState>().store.lock()
+        && let Err(e) = store.drop_unused_draft_files(before)
+    {
+        tracing::warn!(error = %e, "cannot clean up attached files");
+    }
 }
 
 /// Starts the background run, or asks a running one to go again.
@@ -140,7 +151,14 @@ async fn run(app: &AppHandle) {
         };
 
         for upload in mine {
-            match core_drafts::upload(account, &credentials, &folder, &upload.draft).await {
+            let files = match store.outgoing_files(&upload.draft.attachments) {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::warn!(error = %e, "draft not uploaded");
+                    continue;
+                }
+            };
+            match core_drafts::upload(account, &credentials, &folder, &upload.draft, &files).await {
                 Ok(message_id) => {
                     let _ = store.finish_draft_upload(upload, &message_id);
                 }

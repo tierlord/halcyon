@@ -8,17 +8,27 @@
 
 use std::time::{Duration, SystemTime};
 
-use lettre::message::{Mailbox, header::ContentType};
+use lettre::message::header::{ContentTransferEncoding, ContentType};
+use lettre::message::{Attachment, Body, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, Mechanism};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 
+use crate::draft_files::{DraftFile, OutgoingFile};
 use crate::imap::{self, Credentials};
 use crate::model::{Account, Security, ServerConfig};
 use crate::reply::Recipient;
 use crate::{Error, Result};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long handing over a message may take in all: some servers check it for
+/// minutes before they answer, and a slow line needs its time for the
+/// attachments (10 KB/s). Without a limit, a connection that went silent
+/// would hold up the outbox for good.
+fn delivery_timeout(bytes: usize) -> Duration {
+    Duration::from_secs(5 * 60 + bytes as u64 / 10_000)
+}
 
 /// What the composer hands over for sending.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -34,6 +44,11 @@ pub struct Draft {
     pub references: Vec<String>,
     /// Local id of the message this answers, to mark it answered.
     pub reply_to_local_id: Option<i64>,
+    /// Attached files; their contents are in the store
+    /// ([`crate::store::Store::outgoing_files`]). Missing in drafts from
+    /// before there were attachments.
+    #[serde(default)]
+    pub attachments: Vec<DraftFile>,
 }
 
 /// A built message, ready for the outbox.
@@ -59,12 +74,18 @@ fn mailbox(r: &Recipient) -> Result<Mailbox> {
     ))
 }
 
-/// Builds the message. Fails on invalid addresses or without recipients.
-pub fn build(draft: &Draft, account: &Account, date: SystemTime) -> Result<Built> {
+/// Builds the message; `files` are the contents of `draft.attachments`.
+/// Fails on invalid addresses or without recipients.
+pub fn build(
+    draft: &Draft,
+    files: &[OutgoingFile],
+    account: &Account,
+    date: SystemTime,
+) -> Result<Built> {
     if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
         return Err(Error::Other("no recipients".into()));
     }
-    build_unchecked(draft, account, date)
+    build_unchecked(draft, files, account, date)
 }
 
 /// Builds the copy of an unfinished message for the drafts folder: no
@@ -76,6 +97,7 @@ pub fn build(draft: &Draft, account: &Account, date: SystemTime) -> Result<Built
 /// server.
 pub fn build_draft(
     draft: &Draft,
+    files: &[OutgoingFile],
     account: &Account,
     date: SystemTime,
 ) -> Result<(Vec<u8>, String)> {
@@ -91,11 +113,37 @@ pub fn build_draft(
         bcc: complete(&draft.bcc),
         ..draft.clone()
     };
-    let built = build_unchecked(&draft, account, date)?;
+    let built = build_unchecked(&draft, files, account, date)?;
     Ok((built.record, built.message_id))
 }
 
-fn build_unchecked(draft: &Draft, account: &Account, date: SystemTime) -> Result<Built> {
+/// One attached file as a part of the message.
+fn file_part(file: &OutgoingFile) -> Result<SinglePart> {
+    let octets = "application/octet-stream";
+    // Always base64, so every byte arrives as it is; the default would send
+    // plain text as text, whose line ends change on the way. Attached mails
+    // must not be encoded (RFC 2046), so they travel as plain files.
+    let mime_type = match file.mime_type.to_ascii_lowercase() {
+        m if m.starts_with("message/") || m.starts_with("multipart/") => octets,
+        _ => &file.mime_type,
+    };
+    let content_type = ContentType::parse(mime_type)
+        .or_else(|_| ContentType::parse(octets))
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let body = Body::new_with_encoding(file.data.clone(), ContentTransferEncoding::Base64)
+        .map_err(|_| Error::Other(format!("cannot encode {}", file.name)))?;
+    Ok(Attachment::new(file.name.clone()).body(body, content_type))
+}
+
+fn build_unchecked(
+    draft: &Draft,
+    files: &[OutgoingFile],
+    account: &Account,
+    date: SystemTime,
+) -> Result<Built> {
+    if files.len() != draft.attachments.len() {
+        return Err(Error::Other("attachments are missing".into()));
+    }
     let from = mailbox(&Recipient {
         name: account.display_name.clone(),
         address: account.email.clone(),
@@ -113,8 +161,7 @@ fn build_unchecked(draft: &Draft, account: &Account, date: SystemTime) -> Result
             .subject(draft.subject.clone())
             .date(date)
             .message_id(Some(format!("<{message_id}>")))
-            .user_agent(concat!("Halcyon/", env!("CARGO_PKG_VERSION")).to_string())
-            .header(ContentType::TEXT_PLAIN);
+            .user_agent(concat!("Halcyon/", env!("CARGO_PKG_VERSION")).to_string());
         for r in &draft.to {
             b = b.to(mailbox(r)?);
         }
@@ -146,8 +193,17 @@ fn build_unchecked(draft: &Draft, account: &Account, date: SystemTime) -> Result
             b = b.envelope(envelope);
         }
         // Normalise line endings; SMTP needs CRLF, which lettre produces.
-        b.body(draft.body.replace("\r\n", "\n"))
-            .map_err(|e| Error::Other(e.to_string()))
+        let text = draft.body.replace("\r\n", "\n");
+        let message = if files.is_empty() {
+            b.header(ContentType::TEXT_PLAIN).body(text)
+        } else {
+            let mut parts = MultiPart::mixed().singlepart(SinglePart::plain(text));
+            for file in files {
+                parts = parts.singlepart(file_part(file)?);
+            }
+            b.multipart(parts)
+        };
+        message.map_err(|e| Error::Other(e.to_string()))
     };
 
     let wire = make(false)?;
@@ -248,9 +304,10 @@ pub async fn deliver(
         .collect();
     let envelope =
         lettre::address::Envelope::new(Some(from), to).map_err(|e| fail(e.to_string(), true))?;
-    transport
-        .send_raw(&envelope, &built.wire)
+    let sending = transport.send_raw(&envelope, &built.wire);
+    tokio::time::timeout(delivery_timeout(built.wire.len()), sending)
         .await
+        .map_err(|_| fail("Der Postausgangsserver antwortet nicht mehr.".into(), false))?
         .map(|_| ())
         .map_err(|e| fail(e.to_string(), e.is_permanent()))
 }
@@ -322,12 +379,12 @@ mod tests {
             body: "Erster Gedanke".into(),
             ..Draft::default()
         };
-        let (bytes, id) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let (bytes, id) = build_draft(&draft, &[], &account(), SystemTime::UNIX_EPOCH).unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("Subject: Halb fertig"));
         assert!(text.contains(&format!("Message-ID: <{id}>")));
         assert!(!text.contains("halcyon.invalid"));
-        assert!(build(&draft, &account(), SystemTime::UNIX_EPOCH).is_err());
+        assert!(build(&draft, &[], &account(), SystemTime::UNIX_EPOCH).is_err());
     }
 
     #[test]
@@ -337,7 +394,7 @@ mod tests {
             to: vec![rcpt(None, "anna@example.org"), rcpt(None, "bern")],
             ..Draft::default()
         };
-        let (bytes, _) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let (bytes, _) = build_draft(&draft, &[], &account(), SystemTime::UNIX_EPOCH).unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("anna@example.org"));
         assert!(!text.contains("bern"));
@@ -351,8 +408,8 @@ mod tests {
             bcc: vec![rcpt(None, "chef@example.org")],
             ..Draft::default()
         };
-        let (bytes, a) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
-        let (_, b) = build_draft(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let (bytes, a) = build_draft(&draft, &[], &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let (_, b) = build_draft(&draft, &[], &account(), SystemTime::UNIX_EPOCH).unwrap();
         assert_ne!(a, b);
         assert!(String::from_utf8_lossy(&bytes).contains("chef@example.org"));
     }
@@ -372,9 +429,11 @@ mod tests {
                 "m1@zulieferer.example".into(),
             ],
             reply_to_local_id: Some(7),
+            attachments: Vec::new(),
         };
         let built = build(
             &draft,
+            &[],
             &account(),
             SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_294_900),
         )
@@ -412,8 +471,59 @@ mod tests {
             subject: "x".into(),
             ..Default::default()
         };
-        assert!(build(&draft, &account(), SystemTime::now()).is_err());
+        assert!(build(&draft, &[], &account(), SystemTime::now()).is_err());
         draft.to = vec![rcpt(None, "kein-at-zeichen")];
-        assert!(build(&draft, &account(), SystemTime::now()).is_err());
+        assert!(build(&draft, &[], &account(), SystemTime::now()).is_err());
+    }
+
+    #[test]
+    fn attachments_arrive_byte_for_byte() {
+        let file = |name: &str, mime_type: &str, data: &[u8]| OutgoingFile {
+            name: name.into(),
+            mime_type: mime_type.into(),
+            data: data.to_vec(),
+        };
+        let all_bytes: Vec<u8> = (0..=255).cycle().take(10_000).collect();
+        let files = [
+            file("Übersicht für März.pdf", "application/pdf", &all_bytes),
+            // Line ends of text files stay as they are.
+            file("notiz.txt", "text/plain", b"a\nb\r\nc\n"),
+            file("alt.eml", "message/rfc822", b"Subject: alt\n\nText\n"),
+            file("leer", "kein typ", b""),
+        ];
+        let refer = |f: &OutgoingFile| DraftFile {
+            id: 0,
+            name: f.name.clone(),
+            mime_type: f.mime_type.clone(),
+            size: f.data.len(),
+        };
+        let draft = Draft {
+            account_id: 1,
+            to: vec![rcpt(None, "anna@example.org")],
+            body: "Grüße\n\nanbei alles".into(),
+            attachments: files.iter().map(refer).collect(),
+            ..Draft::default()
+        };
+        let built = build(&draft, &files, &account(), SystemTime::now()).unwrap();
+        for raw in [&built.wire, &built.record] {
+            let got = crate::content::parse(raw);
+            assert_eq!(
+                got.text.unwrap().replace("\r\n", "\n").trim_end(),
+                draft.body
+            );
+            let names: Vec<_> = got.attachments.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["Übersicht für März.pdf", "notiz.txt", "alt.eml", "leer"]
+            );
+            for (a, f) in got.attachments.iter().zip(&files) {
+                let data = crate::content::attachment_data(raw, a.part).unwrap();
+                assert_eq!(data, f.data, "{}", f.name);
+            }
+            // SMTP allows 998 characters per line.
+            assert!(raw.split(|b| *b == b'\n').all(|l| l.len() <= 998));
+        }
+        // Never silently without the files.
+        assert!(build(&draft, &[], &account(), SystemTime::now()).is_err());
     }
 }

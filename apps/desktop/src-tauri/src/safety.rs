@@ -84,9 +84,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// One backup a day, as long as Halcyon runs.
 pub fn start_backups(app: &AppHandle) {
     let db = app.state::<AppState>().db_path.clone();
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK).await;
         loop {
+            // An editor may hold files it has not saved yet, but not for a week.
+            crate::drafts::drop_unused_files(&app, outbox::now() - 7 * BACKUP_EVERY);
             let newest = backup::list(&db)
                 .ok()
                 .and_then(|l| l.first().map(|b| b.created_at));

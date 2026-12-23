@@ -2,6 +2,8 @@
 
 import type {
   Draft,
+  DraftFile,
+  Recipient,
   StoredDraft,
   OutboxEntry,
   OutboxEvent,
@@ -601,6 +603,10 @@ export function composeReply(id: number, kind: ReplyKind) {
       references: [],
       body: `\n\nAm ${new Date((m?.header.date ?? 0) * 1000).toLocaleString('de-DE')} schrieb ${from.name ?? from.address}:\n> ${m?.preview ?? ''}`,
     },
+    attachments:
+      kind === 'forward' && m?.has_attachments
+        ? [{ id: 1, name: 'Rechnung 2026-11.pdf', mime_type: 'application/pdf', size: 184_000 }]
+        : [],
   })
 }
 
@@ -611,6 +617,23 @@ let nextSendId = 1
 export function onOutbox(handler: (e: OutboxEvent) => void): () => void {
   outboxHandlers.add(handler)
   return () => outboxHandlers.delete(handler)
+}
+
+let nextFileId = 100
+
+export function attachFile(file: File): Promise<DraftFile> {
+  return delay({ id: nextFileId++, name: file.name, mime_type: file.type, size: file.size }, 150)
+}
+
+export function knownAddresses(): Promise<Recipient[]> {
+  const known = new Map<string, Recipient>()
+  for (const m of all) {
+    const address = m.header.from_addr?.toLowerCase()
+    if (address && m.folder_role !== 'junk' && !known.has(address)) {
+      known.set(address, { name: m.header.from_name, address })
+    }
+  }
+  return delay([...known.values()], 30)
 }
 
 const mockDrafts = new Map<number, Draft>()
@@ -639,6 +662,7 @@ export function editServerDraft(messageId: number): Promise<StoredDraft> {
     in_reply_to: null,
     references: [],
     reply_to_local_id: null,
+    attachments: [],
   }
   const id = nextDraftId++
   mockDrafts.set(id, draft)
@@ -675,6 +699,7 @@ const failedSends = new Map<number, Draft>([
       in_reply_to: null,
       references: [],
       reply_to_local_id: null,
+    attachments: [],
     },
   ],
 ])

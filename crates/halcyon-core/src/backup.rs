@@ -202,7 +202,7 @@ mod tests {
             subject: "Hallo".into(),
             ..Default::default()
         };
-        let built = build(&draft, &a, std::time::SystemTime::now()).unwrap();
+        let built = build(&draft, &[], &a, std::time::SystemTime::now()).unwrap();
         store.queue_outgoing(&draft, &built, 100).unwrap();
         store
     }
