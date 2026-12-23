@@ -16,6 +16,7 @@
   import Icon from './Icon.svelte'
   import { accountLabel } from './format'
   import { getThemeMode, setThemeMode, type ThemeMode } from './theme.svelte'
+  import { setShortcutsEnabled, shortcutsEnabled } from './shortcuts.svelte'
   import type { FolderRole, Overview, View } from './types'
 
 
@@ -31,7 +32,9 @@
     onselect,
     onselectsection,
     onshowcases,
+    casesActive = false,
     onmanageaccounts,
+    onshowshortcuts,
     oncontext,
   }: {
     overview: Overview | null
@@ -49,7 +52,10 @@
     onselect: (v: View) => void
     onselectsection: (s: 'today' | 'invoices') => void
     onshowcases?: () => void
+    /** "Vorgänge & Quellen" led to the current view; it is marked instead of the inbox. */
+    casesActive?: boolean
     onmanageaccounts: () => void
+    onshowshortcuts: () => void
     /** Right-click or context-menu key on an item; x/y in window coordinates. */
     oncontext: (target: SidebarTarget, x: number, y: number) => void
   } = $props()
@@ -78,7 +84,8 @@
   }
 
   const inMail = $derived(section === 'mail')
-  const isUnified = (role: FolderRole) => inMail && view.kind === 'unified' && view.role === role
+  const isUnified = (role: FolderRole) =>
+    inMail && !casesActive && view.kind === 'unified' && view.role === role
   let expandedAccountId = $state<number | null>(null)
   let autoExpandedOnce = false
   let settingsOpen = $state(false)
@@ -229,17 +236,6 @@
           {/each}
         </div>
         <div class="settings-sep"></div>
-        <button
-          type="button"
-          class="safety-link"
-          onclick={() => {
-            settingsOpen = false
-            onshowsafety()
-          }}
-        >
-          Sicherung und Protokoll …
-        </button>
-        <div class="settings-sep"></div>
         <div class="settings-row">
           <div class="settings-row-text">
             <span class="settings-row-title" id="auto-read-label">Automatisch als gelesen markieren</span>
@@ -258,6 +254,44 @@
             <span class="switch-thumb"></span>
           </button>
         </div>
+        <div class="settings-sep"></div>
+        <div class="settings-row">
+          <div class="settings-row-text">
+            <span class="settings-row-title" id="shortcuts-label">Tastenkürzel</span>
+            <span class="settings-row-hint">Einzelne Tasten wie r oder / lösen Aktionen aus</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={shortcutsEnabled()}
+            aria-labelledby="shortcuts-label"
+            class="switch-btn"
+            class:on={shortcutsEnabled()}
+            onclick={() => setShortcutsEnabled(!shortcutsEnabled())}
+          >
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+        <button
+          type="button"
+          class="settings-link"
+          onclick={() => {
+            settingsOpen = false
+            onshowsafety()
+          }}
+        >
+          Sicherung und Protokoll …
+        </button>
+        <button
+          type="button"
+          class="settings-link"
+          onclick={() => {
+            settingsOpen = false
+            onshowshortcuts()
+          }}
+        >
+          Alle Tastenkürzel anzeigen
+        </button>
       </div>
     {/if}
   </div>
@@ -278,7 +312,7 @@
     </li>
     {#if onshowcases}
       <li>
-        <button class="item" onclick={onshowcases}>
+        <button class="item" class:active={casesActive} onclick={onshowcases}>
           <Icon name="folder" />
           <span class="label">Vorgänge &amp; Quellen</span>
         </button>
@@ -522,7 +556,7 @@
     color: var(--text-muted);
     line-height: 1.35;
   }
-  .safety-link {
+  .settings-link {
     align-self: flex-start;
     padding: 2px 0;
     border: 0;
@@ -533,7 +567,7 @@
     text-decoration: underline;
     text-underline-offset: 2px;
   }
-  .safety-link:hover {
+  .settings-link:hover {
     color: var(--text);
   }
   .switch-btn {

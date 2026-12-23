@@ -3,9 +3,10 @@
   import * as api from './api'
   import { getBrandLogo, subscribeLogos } from './brandLogos'
   import Icon from './Icon.svelte'
+  import { keyHint, shortcutsEnabled } from './shortcuts.svelte'
   import { initials, longDate } from './format'
   import { isAppDark } from './theme.svelte'
-  import { checkLink, holdsBack, ISSUE_TEXT, isStrong, type LinkIssue } from './phishing'
+  import { checkLink, holdsBack, ISSUE_TEXT, isStrong, logoAddress, type LinkIssue } from './phishing'
   import { isFlagged, isSeen, type MaskedPreview, type MessageSummary, type MessageView } from './types'
 
   let {
@@ -105,7 +106,7 @@
   const senderLogo = $derived.by(() => {
     void logoVersion
     if (!message || message.folder_role === 'sent' || !message.header.dmarc_pass) return null
-    return getBrandLogo(message.header.from_addr)
+    return getBrandLogo(logoAddress(message))
   })
 
   // Requests can overlap while flipping through messages; only the newest
@@ -150,7 +151,12 @@
   })
 
   async function copyOtp(code: string) {
-    await navigator.clipboard.writeText(code)
+    try {
+      await api.copySecret(code)
+    } catch (e) {
+      notice = String(e)
+      return
+    }
     otpCopied = true
     setTimeout(() => {
       otpCopied = false
@@ -298,7 +304,7 @@
           <span>Weiter bearbeiten</span>
         </button>
       {/if}
-      <button type="button" class="action" onclick={() => onreply(message, 'reply')} title="Antworten (R)">
+      <button type="button" class="action" onclick={() => onreply(message, 'reply')} title={`Antworten${keyHint('R')}`}>
         <Icon name="reply" size={16} />
         <span>Antworten</span>
       </button>
@@ -307,7 +313,7 @@
           type="button"
           class="action icon-only"
           onclick={() => onreply(message, 'reply_all')}
-          title="Allen antworten (A)"
+          title={`Allen antworten${keyHint('A')}`}
           aria-label="Allen antworten"
         >
           <Icon name="replyall" size={16} />
@@ -317,7 +323,7 @@
         type="button"
         class="action icon-only"
         onclick={() => onreply(message, 'forward')}
-        title="Weiterleiten (F)"
+        title={`Weiterleiten${keyHint('F')}`}
         aria-label="Weiterleiten"
       >
         <Icon name="forward" size={16} />
@@ -327,7 +333,7 @@
         type="button"
         class="action"
         onclick={() => ontoggleread(message)}
-        title={isSeen(message) ? 'Als ungelesen markieren (U)' : 'Als gelesen markieren (U)'}
+        title={(isSeen(message) ? 'Als ungelesen markieren' : 'Als gelesen markieren') + keyHint('U')}
       >
         <Icon name={isSeen(message) ? 'mail' : 'mailopen'} size={16} />
         <span>{isSeen(message) ? 'Ungelesen' : 'Gelesen'}</span>
@@ -337,7 +343,7 @@
         class="action icon-only"
         class:on={isFlagged(message)}
         onclick={() => ontoggleflag(message)}
-        title="Markieren (S)"
+        title={`Markieren${keyHint('S')}`}
         aria-label="Markieren"
         aria-pressed={isFlagged(message)}
       >
@@ -417,8 +423,9 @@
           <Icon name="copy" size={16} />
           <span>Bestätigungscode erkannt: <strong class="otp-code">{view.otp_code}</strong></span>
           <div class="hint-actions">
-            <button type="button" class="small-btn primary" onclick={() => copyOtp(view!.otp_code!)}>
-              {otpCopied ? 'Kopiert ✓' : 'Code kopieren'}
+            <button type="button" class="small-btn primary" onclick={() => copyOtp(view!.otp_code!)}
+              title="Der Code bleibt eine Minute in der Zwischenablage.">
+              {otpCopied ? 'Kopiert ✓ (1 Minute)' : 'Code kopieren'}
             </button>
           </div>
         </div>
@@ -676,7 +683,14 @@
     <div class="nothing">
       <img src="/halcyon.svg" alt="" width="72" height="72" />
       <p>Wähle eine Nachricht aus.</p>
-      <p class="keys"><kbd>↑</kbd> <kbd>↓</kbd> blättern · <kbd>/</kbd> suchen</p>
+      <p class="keys">
+        <kbd>↑</kbd> <kbd>↓</kbd> blättern ·
+        {#if shortcutsEnabled()}
+          <kbd>/</kbd> suchen · <kbd>?</kbd> alle Kürzel
+        {:else}
+          <kbd>Strg</kbd>+<kbd>K</kbd> suchen
+        {/if}
+      </p>
     </div>
   {/if}
 </article>
@@ -756,10 +770,13 @@
     font-weight: 650;
     line-height: 1.3;
   }
+  /* Wraps instead of squeezing: in a narrow pane a long sender name used to
+     spill over the date. */
   .sender {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
+    gap: 4px 12px;
   }
   .avatar {
     width: 40px;
@@ -793,16 +810,24 @@
     object-fit: cover;
   }
   .who {
-    flex: 1;
+    flex: 1 1 12rem;
     min-width: 0;
   }
   .name {
     font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .addr {
+    overflow-wrap: anywhere;
   }
   .addr,
-  time {
+  .sender time {
     color: var(--text-muted);
     font-size: 13px;
+  }
+  /* Right-aligned beside the sender; on its own line once the pane is narrow. */
+  .sender time {
+    margin-left: auto;
   }
   .details {
     display: grid;
@@ -900,6 +925,10 @@
   .file-size {
     color: var(--text-muted);
     white-space: nowrap;
+  }
+  /* The name gives way first, so "Speichern" stays whole. */
+  .files .small-btn {
+    flex: none;
   }
   .notice {
     display: flex;

@@ -38,7 +38,7 @@ Schatten, im dunklen durch eine hellere Fläche mit feinem Glanzrand.
 | `--card-surface` | Fläche einer Karte |
 | `--card-radius`, `--card-radius-sm` | Eckenradius (22 px, 16 px für Listen und kleine Karten) |
 | `--card-shadow`, `--card-highlight` | Schatten (hell) bzw. Glanzrand (dunkel) |
-| `--brand-mix`, `--brand-mix-end` | Anteil der Markenfarbe am Anfang und Ende des Verlaufs (hell 14 % → 0 %, dunkel 42 % → 14 %) |
+| `--brand-mix`, `--brand-mix-end` | Anteil der Markenfarbe am Anfang und Ende des Verlaufs (hell 14 % → 0 %, dunkel 20 % → 5 %) |
 | `--text-soft` | Zweite Zeilen und Detailtext |
 | `--tile-shadow` | Schatten bzw. Ring der Logo-Kachel |
 | `--pill-mix` | Tönung weicher Schaltflächen |
@@ -52,21 +52,24 @@ Schatten, im dunklen durch eine hellere Fläche mit feinem Glanzrand.
 - Ungelesen ist kein Hinweis: Viele Mails bleiben absichtlich ungeöffnet. Der
   Ungelesen-Punkt in Listen ist deshalb neutral (`--unread` = `--text-muted`),
   zusammen mit fetter Schrift. Ocker-Punkte nur für „braucht dich".
-- Im dunklen Design ist die Karte deutlich farbiger: Verlauf von 42 % auf 14 %
-  Markenfarbe, eine gesättigte 4-px-Kante in der Markenfarbe (`--edge-w`), ein
-  weicher Schein unter der Karte (`--glow-mix`) und um die Logo-Kachel
-  (`--halo-*`). Akzente (Fortschritt, Chips, Punkte, gefüllte Schaltfläche)
-  nehmen eine hellere, gesättigtere Variante (`--brand-d`, Sättigung 0,6–0,88,
-  Helligkeit ≥ 0,6, Label pitch-black ≥ 4,5:1). Die Tönungsquelle `--brand-dt`
-  wird je Farbton so hell gewählt, wie Snow-Text es auf dem stärksten Punkt des
-  Verlaufs noch mit ≥ 4,65:1 (Fließtext und `--text-soft`) erlaubt. Die Klasse
-  `.brand-scope` (app.css) wählt je Theme zwischen den hellen (`--brand`,
-  `--brand-k`) und dunklen Werten (`--brand-d`, `--brand-dt`, `--brand-kd`).
+- Im dunklen Design bleibt die Karte ruhig: ein leiser Verlauf von 20 % auf 5 %
+  Markenfarbe, keine farbige Kante (`--edge-w` = 0), kein Schein unter der Karte
+  (`--glow-mix` = 0) und keiner um die Logo-Kachel (`--halo-*` = 0). Bei Hover
+  bekommt die Karte nur einen feinen hellen Rand. Kleine Akzente (Fortschritt,
+  Chips, Punkte) nehmen eine hellere, gesättigtere Variante (`--brand-d`,
+  Sättigung 0,6–0,88, Helligkeit ≥ 0,6). Die gefüllte Schaltfläche ist dort
+  keine kräftige Fläche, sondern 30 % `--brand-d` über `--card-surface` mit
+  Snow-Text (≥ 5:1 über alle Farbtöne). Die Tönungsquelle `--brand-dt` hat
+  Sättigung 0,5 und wird je Farbton so hell gewählt, wie Snow-Text es auf dem
+  stärksten Punkt des Verlaufs noch mit ≥ 4,65:1 (Fließtext und `--text-soft`)
+  erlaubt. Die Klasse `.brand-scope` (app.css) wählt je Theme zwischen den
+  hellen (`--brand`, `--brand-k`) und dunklen Werten (`--brand-d`, `--brand-dt`,
+  `--brand-kd`). Grund: Kräftige Karten wirkten auf dunklem Grund zu laut.
 - Neutrale Karten („Läuft von allein“, „Wie immer“, leerer Zustand) sind im
   dunklen Design etwas reicher (`--card-surface` = Blue Slate 22 % über Snow 6 %
   über Pitch Black), bleiben aber ruhig.
 - Die Werte in `brandColor.ts` spiegeln `--card-surface`, `--brand-mix` (hell
-  14 %, dunkel 42 %) und müssen bei Änderungen mitgezogen werden.
+  14 %, dunkel 20 %) und müssen bei Änderungen mitgezogen werden.
 
 ## Bestellungen auf „Heute“
 

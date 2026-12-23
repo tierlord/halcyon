@@ -15,6 +15,8 @@
   import ContextMenu, { type MenuItem } from './lib/ContextMenu.svelte'
   import type { SidebarTarget } from './lib/Sidebar.svelte'
   import Icon from './lib/Icon.svelte'
+  import ShortcutsDialog from './lib/ShortcutsDialog.svelte'
+  import { isCharacterKey, keyHint, shortcutsEnabled } from './lib/shortcuts.svelte'
   import Invoices from './lib/Invoices.svelte'
   import MessageList from './lib/MessageList.svelte'
   import ReadingPane from './lib/ReadingPane.svelte'
@@ -78,6 +80,7 @@
   let syncStatus = $state('')
   let errors: string[] = $state([])
   let accountDialogOpen = $state(false)
+  let shortcutsOpen = $state(false)
   let live: Record<string, LiveState> = $state({})
   // Accounts being synced right now: by the full sync (one at a time) or by
   // a background watcher.
@@ -356,10 +359,16 @@
     }
     todayOpenId = null
     todayExpanded = null
+    casesEntry = false
     section = next
   }
 
+  // "Vorgänge & Quellen" opens the unified inbox too; remember which entry
+  // led there so the sidebar marks only that one.
+  let casesEntry = $state(false)
+
   function selectView(v: View) {
+    casesEntry = false
     showSection('mail')
     view = v
     query = ''
@@ -838,7 +847,7 @@
     }
     if (motionLab) return
     if (outboxOpen || safetyOpen || closing) return
-    if (accountDialogOpen || composing || menu || confirmEmpty) return
+    if (accountDialogOpen || composing || menu || confirmEmpty || shortcutsOpen) return
     const typing =
       e.target instanceof HTMLInputElement ||
       e.target instanceof HTMLTextAreaElement ||
@@ -850,13 +859,20 @@
       return
     }
     if (typing || e.ctrlKey || e.metaKey || e.altKey) {
+      // Strg+K stays on with single-key shortcuts off: it cannot fire by accident.
       if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
         e.preventDefault()
         searchInput?.focus()
       }
       return
     }
-    if (e.key === '/') {
+    // Single character keys can fire by accident (speech input, a slipped
+    // finger); with the switch off they do nothing (WCAG 2.1.4).
+    if (!shortcutsEnabled() && isCharacterKey(e.key)) return
+    if (e.key === '?') {
+      e.preventDefault()
+      shortcutsOpen = true
+    } else if (e.key === '/') {
       e.preventDefault()
       searchInput?.focus()
     } else if (e.key === 'ArrowDown' || e.key === 'j') {
@@ -1038,7 +1054,7 @@
     turnMap = next
   }
 
-  function dismissFromToday(d: Dismissal, label = 'Entfernt') {
+  function dismissFromToday(d: Dismissal, label = 'Ausgeblendet') {
     if (d.kind === 'case') {
       void changeCaseStatus(d.caseId, 'done')
       offerUndo({ label, undo: () => void changeCaseStatus(d.caseId, d.previous) })
@@ -1185,6 +1201,7 @@
     outbox={outboxShown.some((o) => o.state === 'failed') ? 'failed' : outboxShown.length ? 'waiting' : null}
     onshowoutbox={() => (outboxOpen = true)}
     onshowsafety={() => (safetyOpen = true)}
+    casesActive={casesEntry && section === 'mail' && view.kind === 'unified' && !searching}
     {activeEmails}
     onselect={(v) => {
       selectedCaseId = null
@@ -1198,8 +1215,10 @@
       selectedCaseId = null
       selectedId = null
       selectView({ kind: 'unified', role: 'inbox' })
+      casesEntry = true
     }}
     onmanageaccounts={() => (accountDialogOpen = true)}
+    onshowshortcuts={() => (shortcutsOpen = true)}
     oncontext={openContext}
   />
 
@@ -1237,7 +1256,7 @@
           aria-label="Suche"
           spellcheck="false"
         />
-        {#if !searching}<kbd>/</kbd>{/if}
+        {#if !searching && shortcutsEnabled()}<kbd>/</kbd>{/if}
       </label>
 
       <div class="status" aria-live="polite">
@@ -1263,7 +1282,7 @@
         <span>{syncStatus}</span>
       </div>
 
-      <button class="compose" onclick={newMessage} title="Neue Nachricht (C)">
+      <button class="compose" onclick={newMessage} title={`Neue Nachricht${keyHint('C')}`}>
         <Icon name="compose" />
         <span>Verfassen</span>
       </button>
@@ -1555,6 +1574,10 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if shortcutsOpen}
+  <ShortcutsDialog onclose={() => (shortcutsOpen = false)} />
 {/if}
 
 {#if accountDialogOpen}

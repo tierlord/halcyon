@@ -460,6 +460,29 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Whether a brand logo for `domain` may be fetched from the network.
+    /// Asking the domain (DNS, its website) tells its owner that a mail
+    /// arrived, so a domain known only from mail the check flagged is not
+    /// asked. A domain with no mail at all, or with at least one unflagged
+    /// mail, may be asked. `domain` must have passed
+    /// [`crate::brand::is_valid_domain`], so it holds no `LIKE` wildcards.
+    pub fn may_fetch_brand_logo(&self, domain: &str) -> Result<bool> {
+        let domain = domain.trim().to_ascii_lowercase();
+        let (flagged, clean): (i64, i64) = self.conn.query_row(
+            "SELECT
+                 COALESCE(SUM(phishing_level > 0), 0),
+                 COALESCE(SUM(phishing_level = 0), 0)
+             FROM messages
+             WHERE lower(trim(COALESCE(from_addr, ''))) LIKE '%@' || ?1
+                OR lower(trim(COALESCE(from_addr, ''))) LIKE '%.' || ?1",
+            [&domain],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(flagged == 0 || clean > 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,5 +1104,43 @@ mod tests {
         assert!(err.to_string().contains("junk"));
         assert!(other.store.message(a).unwrap().is_some());
         assert!(other.store.pending_ops(other.account).unwrap().is_empty());
+    }
+
+    fn set_level(fx: &Fx, id: i64, level: Level) {
+        fx.store
+            .conn
+            .execute(
+                "UPDATE messages SET phishing_level = ?1 WHERE id = ?2",
+                params![level.as_db(), id],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn no_logo_fetch_for_a_domain_known_only_from_flagged_mail() {
+        let mut fx = Fx::new();
+        // Never seen: allowed (company names from cases, typed addresses).
+        assert!(fx.store.may_fetch_brand_logo("unbekannt.example").unwrap());
+
+        let lure = fx.add(
+            "<l1@x>",
+            "Bank",
+            "service@login.koeder.example",
+            "Konto",
+            false,
+        );
+        set_level(&fx, lure, Level::Phishing);
+        assert!(!fx.store.may_fetch_brand_logo("koeder.example").unwrap());
+        assert!(!fx.store.may_fetch_brand_logo("KOEDER.example").unwrap());
+
+        let odd = fx.add("<s1@x>", "Shop", "info@shop.example", "Angebot", false);
+        set_level(&fx, odd, Level::Suspicious);
+        assert!(!fx.store.may_fetch_brand_logo("shop.example").unwrap());
+        // One ordinary mail from the same domain: the domain is known anyway.
+        fx.add("<s2@x>", "Shop", "info@shop.example", "Rechnung", true);
+        assert!(fx.store.may_fetch_brand_logo("shop.example").unwrap());
+
+        // A suffix match must not leak across domains.
+        assert!(fx.store.may_fetch_brand_logo("eder.example").unwrap());
     }
 }

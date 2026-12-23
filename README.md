@@ -132,6 +132,13 @@ Datenbank wird beim ersten Öffnen umgestellt. Die Datenbank liegt unter
 (`--db` oder `HALCYON_DB` zum Überschreiben). Mehr Log-Ausgabe mit
 `HALCYON_LOG=debug`.
 
+Die Desktop-App sichert einmal am Tag alles, was nicht auf dem Mailserver
+liegt (Zuordnungen, Gelerntes, Belege, Entwürfe, Postausgang), verschlüsselt
+in den Ordner `backups` neben der Datenbank und behält fünf Stände. Ihr
+Protokoll steht daneben in `logs/halcyon.log`. Beides und den
+Wiederherstellungsschlüssel, mit dem sich die Datenbank ohne den Schlüsselbund
+öffnen lässt, zeigt „Sicherung und Protokoll …“ in der Seitenleiste.
+
 **Anmeldung über Google oder Microsoft (OAuth2):** Bei Gmail- und
 Microsoft-Konten bietet der Kontodialog „Mit Google anmelden“ bzw. „Mit
 Microsoft anmelden“ an. Die Anmeldung läuft im Browser; Halcyon speichert nur
@@ -185,6 +192,7 @@ Die ausführliche Planung steht in [ROADMAP.md](ROADMAP.md).
 - [x] Entwürfe: lokal gesichert und als Kopie im Entwürfe-Ordner
 - [ ] Anhänge senden, Signaturen
 - [x] Verschlüsselte Datenbank (SQLCipher, Schlüssel im Schlüsselbund)
+- [x] Tägliche Sicherung, Wiederherstellungsschlüssel und Protokolldatei
 - [x] Fertige Pakete für Linux (.deb, AppImage); Flatpak offen
 - [ ] Windows
 - [ ] Mobil: Oberfläche für Touch und schmale Bildschirme (Wischen statt Ziehen, eine Spalte), danach Android

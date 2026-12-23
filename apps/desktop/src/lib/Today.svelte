@@ -37,7 +37,7 @@
     ondeletemails,
   }: {
     model: TodayModel
-    /** The pending "Entfernt · Rückgängig" bar; null when nothing can be undone. */
+    /** The pending "Ausgeblendet · Rückgängig" bar; null when nothing can be undone. */
     undo?: { label: string } | null
     /** Key of the expanded "Für dich" card; owned by the parent so it survives the full view. */
     expandedKey?: string | null
@@ -316,7 +316,8 @@
 {/snippet}
 
 {#snippet dismissButton(d: Dismissal)}
-  <button type="button" class="dismiss" aria-label="Entfernen" onclick={() => ondismiss(d)}>
+  <!-- Only leaves "Heute"; the mail itself stays where it is. -->
+  <button type="button" class="dismiss" aria-label="Ausblenden" title="Ausblenden, die Mail bleibt erhalten" onclick={() => ondismiss(d)}>
     <Icon name="x" size={15} />
   </button>
 {/snippet}
@@ -569,7 +570,13 @@
                       onchoose={(t, b) => chooseFor(item, t, b)}
                     />
                   {/if}
-                  <button type="button" class="dismiss" aria-label="Entfernen" onclick={() => dismissCard(item)}>
+                  <button
+                    type="button"
+                    class="dismiss"
+                    aria-label="Ausblenden"
+                    title="Ausblenden, die Mail bleibt erhalten"
+                    onclick={() => dismissCard(item)}
+                  >
                     <Icon name="x" size={15} />
                   </button>
                 </div>
@@ -696,7 +703,7 @@
           {#if heldOpen}
             <ul class="held-list" transition:slide={{ duration: EXPAND_MS }}>
               {#each model.held.rows as r (r.message.id)}
-                {@const style = brandFor(r.message.header.from_addr, r.sender)}
+                {@const style = brandFor(null, r.sender)}
                 <li
                   class="held-item brand-scope"
                   {style}
@@ -705,7 +712,7 @@
                     messageId: r.message.id,
                     current: bundleTarget(OTHER_KEY),
                     label: `${r.sender}: ${r.subject}`,
-                    brandEmail: r.message.header.from_addr,
+                    brandEmail: null,
                     name: r.sender,
                     style,
                   }}
@@ -1029,9 +1036,14 @@
     transform: scale(0.98);
   }
   .btn.primary {
-    /* light: logo colour; dark: the vivid accent with a pitch-black label */
-    background: color-mix(in srgb, var(--brand-d, var(--accent-fill)) var(--dark-share), var(--brand-btn, var(--accent-fill)));
-    color: color-mix(in srgb, var(--pitch-black) var(--dark-share), var(--brand-on, var(--on-accent-fill)));
+    /* light: logo colour; dark: a muted brand pill with snow text, because a
+       vivid fill is the loudest thing on a dark screen */
+    background: color-mix(
+      in srgb,
+      color-mix(in srgb, var(--brand-d, var(--accent-fill)) 30%, var(--card-surface)) var(--dark-share),
+      var(--brand-btn, var(--accent-fill))
+    );
+    color: color-mix(in srgb, var(--text) var(--dark-share), var(--brand-on, var(--on-accent-fill)));
   }
   .btn.primary:hover {
     filter: brightness(1.08);

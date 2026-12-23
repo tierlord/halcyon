@@ -2,7 +2,7 @@
 // Pure functions only: the view (Today.svelte) renders, App.svelte wires actions.
 
 import type { CaseItem, CaseEvent, CaseStatus } from './cases'
-import { holdsBack } from './phishing'
+import { holdsBack, logoAddress } from './phishing'
 import { groupBundles, type Bundle, type BundleRow, type BundleSectionModel, type Placement } from './bundles'
 import type {
   MessageSummary,
@@ -483,7 +483,7 @@ export function buildToday(input: TodayInput): TodayModel {
       sub: m.header.subject ?? '(kein Betreff)',
       detail: m.preview,
       why: t.reason,
-      brandEmail: m.header.from_addr,
+      brandEmail: logoAddress(m),
       name: senderName(m),
       openId: m.id,
       replyTo: m,
@@ -519,7 +519,7 @@ export function buildToday(input: TodayInput): TodayModel {
       sub: c ? c.nextStep : null,
       detail: m.preview,
       why: placements.get(m.id)?.reason ?? 'Von dir hierher gelegt',
-      brandEmail: m.header.from_addr,
+      brandEmail: logoAddress(m),
       name: senderName(m),
       openId: m.id,
       replyTo: m,
@@ -627,7 +627,7 @@ export function buildToday(input: TodayInput): TodayModel {
       sender: senderName(m),
       subject: visible(m.header.subject ?? '(kein Betreff)'),
       date: m.header.date ?? 0,
-      brandEmail: m.header.from_addr,
+      brandEmail: logoAddress(m),
       isNew: (m.header.date ?? 0) >= since,
     }))
   const bundleSections = groupBundles({

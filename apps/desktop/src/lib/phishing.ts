@@ -23,6 +23,16 @@ export function holdsBack(m: MessageSummary): boolean {
   return p.level === 'suspicious' && !p.acknowledged
 }
 
+/**
+ * The sender address to look up a brand logo for, or null for mail that is
+ * held back. Fetching a logo asks the sender's domain (DNS, website), which
+ * tells a phishing sender that the mail arrived; a real logo would also lend
+ * a forged mail credibility.
+ */
+export function logoAddress(m: MessageSummary): string | null {
+  return holdsBack(m) ? null : m.header.from_addr
+}
+
 export const ISSUE_TEXT: Record<LinkIssue, string> = {
   script: 'Der Link führt Programmcode aus, statt eine Webseite zu öffnen.',
   encoded_host: 'Der Servername ist mit kodierten Zeichen getarnt.',
