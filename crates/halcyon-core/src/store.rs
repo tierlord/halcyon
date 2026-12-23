@@ -643,8 +643,8 @@ CREATE TABLE phishing_acknowledged (
 "#,
     // 24: drafts (see `drafts`). `draft` is the editor's state as JSON;
     // `server_message_id` names the copy in the drafts folder, if any;
-    // `upload_pending` is set when the local state is newer than that copy
-    // and the user left the editor. `draft_removals` keeps server copies
+    // `upload_pending` is 1 when the local state is newer than that copy and
+    // the user left the editor, 2 while the editor is still open. `draft_removals` keeps server copies
     // that are no longer wanted until the server confirms they are gone.
     r#"
 CREATE TABLE drafts (

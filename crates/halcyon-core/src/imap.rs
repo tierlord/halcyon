@@ -521,6 +521,15 @@ fn addresses(list: Option<AddressList<'_>>) -> Vec<String> {
         .collect()
 }
 
+/// The `Bcc` of a raw message. Only the user's own drafts have one, so it is
+/// not part of [`MessageHeader`].
+pub(crate) fn bcc_addresses(raw: &[u8]) -> Vec<String> {
+    MessageParser::new()
+        .parse(raw)
+        .map(|msg| addresses(msg.bcc()))
+        .unwrap_or_default()
+}
+
 /// Extracts the `<...>` items of headers like List-Unsubscribe and List-ID.
 fn angle_items(value: &str) -> Vec<String> {
     let unfolded = value.replace(['\r', '\n'], "");

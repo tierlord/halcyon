@@ -64,13 +64,23 @@ pub async fn edit_server_draft(
     message_id: i64,
 ) -> CmdResult<StoredDraft> {
     let raw = crate::raw_message(&state, message_id).await?;
-    let text = halcyon_core::content::parse(&raw).text.unwrap_or_default();
     state
         .store
         .lock()
         .map_err(err)?
-        .adopt_server_draft(message_id, &text, outbox::now())
+        .adopt_server_draft(message_id, &raw, outbox::now())
         .map_err(err)
+}
+
+/// At the start: drafts whose editor was open when Halcyon ended go to the
+/// drafts folder too, where the user finds them again.
+pub fn start(app: &AppHandle) {
+    if let Ok(store) = app.state::<AppState>().store.lock()
+        && let Err(e) = store.queue_interrupted_drafts()
+    {
+        tracing::warn!(error = %e, "cannot queue interrupted drafts");
+    }
+    schedule(app);
 }
 
 /// Starts the background run, or asks a running one to go again.
