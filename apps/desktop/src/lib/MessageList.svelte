@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte'
   import { getBrandLogo, subscribeLogos } from './brandLogos'
   import { holdsBack, logoAddress } from './phishing'
-  import { accountLabel, listDate } from './format'
+  import { accountLabel, initials, listDate } from './format'
   import { isFlagged, isSeen, type MessageSummary, type MessageTurnInfo } from './types'
 
   let {
@@ -192,6 +192,18 @@
     return groups
   })
 
+  /** The mail whose sender stands for a thread: the other side, best one with a logo. */
+  function faceOf(group: ThreadGroup): MessageSummary {
+    const incoming = group.items.filter((m) => m.folder_role !== 'sent')
+    return incoming.find((m) => m.header.dmarc_pass && !holdsBack(m)) ?? incoming.at(-1) ?? group.latest
+  }
+
+  /** Only a verified sender gets a logo; anyone else keeps the initials. */
+  function logoOf(m: MessageSummary) {
+    void logoVersion
+    return m.folder_role !== 'sent' && m.header.dmarc_pass ? getBrandLogo(logoAddress(m)) : null
+  }
+
   function toggleThread(key: string) {
     const next = new Set(expandedThreadKeys)
     if (next.has(key)) {
@@ -202,6 +214,22 @@
     expandedThreadKeys = next
   }
 </script>
+
+{#snippet face(m: MessageSummary)}
+  {@const logo = logoOf(m)}
+  <span class="brand" class:initials={!logo} style:background={logo?.bg ?? undefined} aria-hidden="true">
+    {#if logo}
+      <img
+        src={logo.dataUrl}
+        alt=""
+        class:opaque={!logo.padded}
+        style:transform={logo.scale !== 1 ? `scale(${logo.scale})` : undefined}
+      />
+    {:else}
+      {initials(m.header.from_name?.trim() || null, m.header.from_addr)}
+    {/if}
+  </span>
+{/snippet}
 
 <section class="list" aria-label={title}>
   <header>
@@ -225,7 +253,6 @@
       {#each messages as m (m.id)}
         {@const unread = !isSeen(m)}
         {@const isOutgoing = m.folder_role === 'sent'}
-        {@const logo = (void logoVersion, !isOutgoing && m.header.dmarc_pass ? getBrandLogo(logoAddress(m)) : null)}
         <li
           data-id={m.id}
           class:selected={m.id === selectedId}
@@ -235,21 +262,11 @@
           class:chat-out={isOutgoing}
         >
           <button
-            class:has-brand={!!logo}
             aria-current={m.id === selectedId ? 'true' : undefined}
             onclick={() => onselect(m.id)}
           >
             <span class="dot" aria-hidden="true"></span>{#if unread}<span class="sr-only">Ungelesen: </span>{/if}
-            {#if logo}
-              <span class="brand" style:background={logo.bg ?? undefined} aria-hidden="true">
-                <img
-                  src={logo.dataUrl}
-                  alt=""
-                  class:opaque={!logo.padded}
-                  style:transform={logo.scale !== 1 ? `scale(${logo.scale})` : undefined}
-                />
-              </span>
-            {/if}
+            {@render face(m)}
             <span class="from">
               {#if isOutgoing}Du · Gesendet{:else}{m.header.from_name ?? m.header.from_addr ?? 'Unbekannt'}{/if}
             </span>
@@ -271,8 +288,6 @@
         {@const containsSelected = group.items.some((item) => item.id === selectedId)}
         {@const isExpanded = group.isThread && (expandedThreadKeys.has(group.key) || containsSelected)}
         {@const isHighlighted = group.items.some((item) => highlightedIds.includes(item.id))}
-        {@const brandSource = group.items.find((item) => item.folder_role !== 'sent' && item.header.dmarc_pass && !holdsBack(item)) ?? m}
-        {@const logo = (void logoVersion, brandSource.folder_role !== 'sent' && brandSource.header.dmarc_pass ? getBrandLogo(logoAddress(brandSource)) : null)}
 
         {#if !group.isThread}
           {@const unread = !isSeen(m)}
@@ -283,21 +298,11 @@
             class:case-highlighted={isHighlighted}
           >
             <button
-            class:has-brand={!!logo}
             aria-current={m.id === selectedId ? 'true' : undefined}
             onclick={() => onselect(m.id)}
           >
               <span class="dot" aria-hidden="true"></span>{#if unread}<span class="sr-only">Ungelesen: </span>{/if}
-              {#if logo}
-                <span class="brand" style:background={logo.bg ?? undefined} aria-hidden="true">
-                  <img
-                    src={logo.dataUrl}
-                    alt=""
-                    class:opaque={!logo.padded}
-                    style:transform={logo.scale !== 1 ? `scale(${logo.scale})` : undefined}
-                  />
-                </span>
-              {/if}
+              {@render face(faceOf(group))}
               <span class="from">
                 {m.header.from_name ?? m.header.from_addr ?? 'Unbekannt'}
                 {#if badge}
@@ -325,7 +330,6 @@
             <button
               type="button"
               class="thread-toggle"
-              class:has-brand={!!logo}
               onclick={() => toggleThread(group.key)}
               aria-expanded={isExpanded}
               title={isExpanded ? 'Unterhaltung zuklappen' : 'Unterhaltung aufklappen'}
@@ -334,16 +338,7 @@
               <span class="thread-chevron" class:rotated={isExpanded} aria-hidden="true">
                 <Icon name="chevronRight" size={13} />
               </span>
-              {#if logo}
-                <span class="brand" style:background={logo.bg ?? undefined} aria-hidden="true">
-                  <img
-                    src={logo.dataUrl}
-                    alt=""
-                    class:opaque={!logo.padded}
-                    style:transform={logo.scale !== 1 ? `scale(${logo.scale})` : undefined}
-                  />
-                </span>
-              {/if}
+              {@render face(faceOf(group))}
               <span class="from">
                 {group.participants}
                 {#if badge}
@@ -448,10 +443,10 @@
     overflow: hidden;
     width: 100%;
     display: grid;
-    grid-template-columns: 12px 1fr auto;
+    grid-template-columns: 12px 32px 1fr auto;
     grid-template-areas:
-      'dot from date'
-      'sub-left subject account';
+      'dot brand from date'
+      'sub-left brand subject account';
     column-gap: 10px;
     row-gap: 2px;
     align-items: center;
@@ -460,12 +455,6 @@
     border-radius: var(--radius);
     background: none;
     text-align: left;
-  }
-  li > button.has-brand {
-    grid-template-columns: 12px 32px 1fr auto;
-    grid-template-areas:
-      'dot brand from date'
-      'sub-left brand subject account';
   }
   .brand {
     grid-area: brand;
@@ -481,6 +470,13 @@
     justify-content: center;
     overflow: hidden;
     flex-shrink: 0;
+  }
+  .brand.initials {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--blue-slate) 24%, var(--surface));
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 650;
   }
   .brand img {
     width: 22px;

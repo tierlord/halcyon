@@ -1461,6 +1461,21 @@ pub(crate) fn schedule_link(app: &AppHandle) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            // One time only, first: the phishing check below uses the result.
+            match store.recheck_senders(now) {
+                Ok(0) => {}
+                Ok(verified) => {
+                    tracing::info!(verified, "senders of existing mail verified");
+                    let _ = app.emit(
+                        "mail-changed",
+                        watch::MailChanged {
+                            account_id: 0,
+                            new_messages: 0,
+                        },
+                    );
+                }
+                Err(e) => tracing::warn!(error = %e, "checking existing senders failed"),
+            }
             // One time only, before anything reads the verdicts: assess the
             // existing mail of the last weeks for phishing.
             match store.phishing_backfill(now) {

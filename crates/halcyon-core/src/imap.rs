@@ -734,58 +734,112 @@ fn has_dmarc_pass(headers: mail_parser::Headers<'_>, from_domain: Option<&str>) 
         return false;
     };
     let value = String::from_utf8_lossy(topmost.raw_value());
-    (parse_dmarc_pass(&value) && header_from_matches(&value, from_domain))
-        || has_aligned_dkim_pass(&value, from_domain)
+    let results = auth_results(&value);
+    results.iter().any(|r| is_dmarc_pass(r, from_domain))
+        || results.iter().any(|r| is_aligned_dkim_pass(r, from_domain))
+}
+
+/// Splits the value of an `Authentication-Results` header into its results,
+/// each as lower-case `key=value` tokens; the server name in front is dropped.
+///
+/// Comments and quoted strings (RFC 8601, section 2.2) may hold `;` and
+/// `key=value` themselves: OpenDKIM writes `(2048-bit key; unprotected)`, and
+/// a quoted address is the sender's own text. Neither may start a new result.
+/// An unclosed comment swallows the rest, so broken input never vouches.
+fn auth_results(value: &str) -> Vec<Vec<String>> {
+    fn end_token(clause: &mut Vec<String>, token: &mut String) {
+        if !token.is_empty() {
+            clause.push(std::mem::take(token).to_lowercase());
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut clause = Vec::new();
+    let mut token = String::new();
+    let mut comment_depth = 0u32;
+    let mut quoted = false;
+    // White space (or a comment) was seen; `=` still joins across it.
+    let mut gap = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if comment_depth > 0 {
+            match c {
+                '\\' => _ = chars.next(),
+                '(' => comment_depth += 1,
+                ')' => comment_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if quoted {
+            match c {
+                '\\' => token.extend(chars.next()),
+                '"' => quoted = false,
+                _ => token.push(c),
+            }
+            continue;
+        }
+        match c {
+            '(' => {
+                comment_depth = 1;
+                gap = true;
+            }
+            ';' => {
+                end_token(&mut clause, &mut token);
+                results.push(std::mem::take(&mut clause));
+                gap = false;
+            }
+            c if c.is_whitespace() => gap = true,
+            c => {
+                if gap && c != '=' && !token.ends_with('=') {
+                    end_token(&mut clause, &mut token);
+                }
+                gap = false;
+                if c == '"' {
+                    quoted = true;
+                } else {
+                    token.push(c);
+                }
+            }
+        }
+    }
+    end_token(&mut clause, &mut token);
+    results.push(clause);
+    results.remove(0);
+    results
+}
+
+/// The value of `key` in one result, e.g. `header.d`.
+fn auth_property<'a>(result: &'a [String], key: &str) -> Option<&'a str> {
+    result
+        .iter()
+        .filter_map(|token| token.split_once('='))
+        .find_map(|(k, v)| (k == key && !v.is_empty()).then_some(v))
+}
+
+fn is_dmarc_pass(result: &[String], from_domain: Option<&str>) -> bool {
+    result.first().is_some_and(|t| t == "dmarc=pass")
+        && match auth_property(result, "header.from") {
+            Some(claimed) => from_domain.is_some_and(|d| d.eq_ignore_ascii_case(claimed)),
+            // No header.from given: the receiving server checked the From
+            // domain by definition of DMARC.
+            None => true,
+        }
 }
 
 /// Many providers (e.g. T-Online, Postfix/OpenDKIM) write `dkim=pass` with
 /// `header.d=` or `header.i=` in `Authentication-Results` without a separate
 /// `dmarc=pass` clause. An aligned `dkim=pass` in the topmost header equally
 /// proves the `From` domain is authentic.
-fn has_aligned_dkim_pass(value: &str, from_domain: Option<&str>) -> bool {
-    let Some(from_dom) = from_domain.map(str::trim).filter(|d| !d.is_empty()) else {
+fn is_aligned_dkim_pass(result: &[String], from_domain: Option<&str>) -> bool {
+    let Some(from_domain) = from_domain.map(str::trim).filter(|d| !d.is_empty()) else {
         return false;
     };
-    value.split(';').skip(1).any(|clause| {
-        let lower = clause.trim().to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("dkim") else {
-            return false;
-        };
-        let Some(rest) = rest.trim_start().strip_prefix('=') else {
-            return false;
-        };
-        let Some(after) = rest.trim_start().strip_prefix("pass") else {
-            return false;
-        };
-        if !(after.is_empty() || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')) {
-            return false;
-        }
-        dkim_header_domain(&lower).is_some_and(|d| domains_aligned(d, from_dom))
-    })
-}
-
-fn dkim_header_domain(clause_lower: &str) -> Option<&str> {
-    if let Some(rest) = clause_lower.split("header.d=").nth(1) {
-        let dom = rest
-            .split(|c: char| c.is_whitespace() || c == ';' || c == ')')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('@');
-        if !dom.is_empty() {
-            return Some(dom);
-        }
-    }
-    if let Some(rest) = clause_lower.split("header.i=").nth(1) {
-        let raw = rest
-            .split(|c: char| c.is_whitespace() || c == ';' || c == ')')
-            .next()
-            .unwrap_or("");
-        let dom = raw.rsplit_once('@').map(|(_, d)| d).unwrap_or(raw);
-        if !dom.is_empty() {
-            return Some(dom);
-        }
-    }
-    None
+    let signer = auth_property(result, "header.d")
+        .or_else(|| auth_property(result, "header.i"))
+        .map(|v| v.rsplit_once('@').map_or(v, |(_, domain)| domain));
+    result.first().is_some_and(|t| t == "dkim=pass")
+        && signer.is_some_and(|d| domains_aligned(d, from_domain))
 }
 
 fn domains_aligned(a: &str, b: &str) -> bool {
@@ -799,48 +853,6 @@ fn domains_aligned(a: &str, b: &str) -> bool {
         (Some(ba), Some(bb)) => ba.eq_ignore_ascii_case(&bb),
         _ => false,
     }
-}
-
-/// `header.from=` of the dmarc clause, if given, must name the From domain.
-fn header_from_matches(value: &str, from_domain: Option<&str>) -> bool {
-    let lower = value.to_ascii_lowercase();
-    let Some(clause) = lower
-        .split(';')
-        .map(str::trim)
-        .find(|c| c.starts_with("dmarc"))
-    else {
-        return false;
-    };
-    match clause.split("header.from=").nth(1) {
-        Some(rest) => {
-            let claimed = rest
-                .split(|c: char| c.is_whitespace() || c == ';' || c == ')')
-                .next()
-                .unwrap_or("");
-            from_domain.is_some_and(|d| d.eq_ignore_ascii_case(claimed))
-        }
-        // No header.from given: the receiving server checked the From
-        // domain by definition of DMARC.
-        None => true,
-    }
-}
-
-fn parse_dmarc_pass(value: &str) -> bool {
-    value.split(';').skip(1).any(|clause| {
-        let lower = clause.trim().to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("dmarc") else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        let Some(after) = rest.strip_prefix("pass") else {
-            return false;
-        };
-        after.is_empty() || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
-    })
 }
 
 fn addresses(list: Option<AddressList<'_>>) -> Vec<String> {
@@ -986,6 +998,44 @@ Authentication-Results: mxf9b1;\r\n\tdkim=pass header.d=mail.kleinanzeigen.de;\r
         let raw_dkim_unaligned = b"From: Info <info@shop.example>\r\n\
 Authentication-Results: mailin24.t-online.de;\r\n\tdkim=pass (2048-bit key) header.d=googlegroups.com header.i=@googlegroups.com\r\n\r\n";
         assert!(!parse_header_block(raw_dkim_unaligned).dmarc_pass);
+    }
+
+    #[test]
+    fn comments_and_quotes_do_not_split_authentication_results() {
+        let passes = |results: &str| {
+            let raw = format!(
+                "Authentication-Results: mx.example.org; {results}\r\n\
+From: Shop <info@news.shop.example>\r\n\r\n"
+            );
+            parse_header_block(raw.as_bytes()).dmarc_pass
+        };
+        // OpenDKIM adds what DNSSEC said about the key, after a semicolon.
+        assert!(passes(
+            "dkim=pass (2048-bit key; unprotected) header.d=shop.example header.i=@shop.example"
+        ));
+        assert!(passes(
+            "dkim=pass\r\n\t(2048-bit key (rsa); secure)\r\n\theader.d=\"shop.example\""
+        ));
+        assert!(passes("spf=none; dkim = pass header.i=@shop.example"));
+        assert!(passes(
+            "dmarc=pass (p=none; dis=none) header.from=news.shop.example"
+        ));
+        assert!(!passes(
+            "dkim=fail (2048-bit key; unprotected) header.d=shop.example"
+        ));
+        assert!(!passes(
+            "dkim=pass (2048-bit key; unprotected) header.d=other.example"
+        ));
+
+        // What a comment or a quoted address says is no result of the server.
+        assert!(!passes("spf=fail (x; dkim=pass header.d=shop.example)"));
+        assert!(!passes("spf=fail (x; dmarc=pass"));
+        assert!(!passes(
+            "spf=pass smtp.mailfrom=\"x; dkim=pass header.d=shop.example\"@evil.example"
+        ));
+        assert!(!passes(
+            "dkim=pass header.i=\"a header.d=shop.example\"@evil.example"
+        ));
     }
 
     #[test]
