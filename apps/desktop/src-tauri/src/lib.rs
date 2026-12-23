@@ -2238,3 +2238,21 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running the Halcyon app");
 }
+
+#[cfg(test)]
+mod tests {
+    /// A mail is shown in a `srcdoc` frame, which inherits the window's
+    /// policy on top of its own. Without `https:` here "Bilder laden" has no
+    /// effect. The mail's own policy (`content::wrap_document`) keeps images
+    /// blocked until the user allows them.
+    #[test]
+    fn the_window_lets_mails_load_images() {
+        let config = include_str!("../tauri.conf.json");
+        let images = config
+            .split("img-src ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap();
+        assert!(images.split(' ').any(|source| source == "https:"));
+    }
+}
