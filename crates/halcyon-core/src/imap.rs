@@ -662,7 +662,8 @@ fn flag_name(flag: &Flag<'_>) -> Option<String> {
 
 /// Parses a raw RFC 5322 header block into the fields Halcyon keeps.
 pub fn parse_header_block(raw: &[u8]) -> MessageHeader {
-    let Some(msg) = MessageParser::new().parse_headers(raw) else {
+    let raw = crate::body::repair_header_bytes(raw);
+    let Some(msg) = MessageParser::new().parse_headers(&*raw) else {
         return MessageHeader::default();
     };
     let text_list = |list: Option<mail_parser::TextList<'_>>| -> Vec<String> {

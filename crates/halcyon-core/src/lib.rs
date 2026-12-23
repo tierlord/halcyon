@@ -7,11 +7,14 @@
 pub mod assignments;
 pub mod autoconfig;
 pub mod backup;
+mod body;
 pub mod brand;
 pub mod bundles;
 pub mod cases;
+pub mod contacts;
 pub mod content;
 pub mod dbkey;
+pub mod draft_files;
 pub mod drafts;
 pub mod error;
 pub mod extract;

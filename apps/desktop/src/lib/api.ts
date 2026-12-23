@@ -7,6 +7,7 @@ import type {
   Account,
   DiscoverResult,
   Draft,
+  DraftFile,
   OutboxEvent,
   Recipient,
   ReplyKind,
@@ -227,6 +228,8 @@ export function composeReply(
 ): Promise<{
   account_id: number
   draft: { to: Recipient[]; cc: Recipient[]; subject: string; in_reply_to: string | null; references: string[]; body: string }
+  /** The files of the original, when forwarding. */
+  attachments: DraftFile[]
 }> {
   const utcOffsetMinutes = -new Date().getTimezoneOffset()
   return native
@@ -234,7 +237,31 @@ export function composeReply(
     : mock.composeReply(id, kind)
 }
 
-/** Queues a message; it leaves after the undo window. */
+/** Copies a file into the store, so it can be sent even if the original goes. */
+export async function attachFile(file: File): Promise<DraftFile> {
+  if (!native) return mock.attachFile(file)
+  // The bytes go as they are; as JSON a large file would take many times its size.
+  return invoke('attach_file', await file.arrayBuffer(), {
+    headers: { 'x-name': encodeURIComponent(file.name), 'x-type': encodeURIComponent(file.type) },
+  })
+}
+
+/** Attaches the files the user has just dropped on the window (see `onFileDrag`). */
+export function attachDropped(): Promise<DraftFile[]> {
+  return native ? invoke('attach_dropped') : Promise.resolve([])
+}
+
+/** Files from another program are over the window, gone again, or dropped. */
+export async function onFileDrag(handler: (phase: 'over' | 'gone' | 'dropped') => void): Promise<() => void> {
+  if (!native) return () => {}
+  return listen<'over' | 'gone' | 'dropped'>('file-drag', (e) => handler(e.payload))
+}
+
+/** Addresses to suggest, the likeliest first. */
+export function knownAddresses(): Promise<Recipient[]> {
+  return native ? invoke('known_addresses') : mock.knownAddresses()
+}
+
 /** Queues a message; `draftId` names the saved draft it came from, which then goes away. */
 export function sendMessage(draft: Draft, draftId: number | null = null): Promise<{ id: number; send_after: number }> {
   return native ? invoke('send_message', { draft, draftId }) : mock.sendMessage(draft, draftId)

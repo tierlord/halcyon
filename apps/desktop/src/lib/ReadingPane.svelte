@@ -2,6 +2,7 @@
   import { onDestroy, untrack } from 'svelte'
   import * as api from './api'
   import { getBrandLogo, subscribeLogos } from './brandLogos'
+  import { formatSize } from './fileSize'
   import Icon from './Icon.svelte'
   import { keyHint, shortcutsEnabled } from './shortcuts.svelte'
   import { initials, longDate } from './format'
@@ -287,11 +288,6 @@
     }
   }
 
-  function formatSize(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`
-    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  }
 </script>
 
 <article class="pane" class:embedded onscroll={onPaneScroll}>
@@ -505,6 +501,20 @@
               </button>
             {/if}
           </div>
+        </div>
+      {/if}
+
+      {#if view?.rendered.sealed}
+        <div class="hint">
+          <Icon name="warning" />
+          <span>
+            {#if view.rendered.sealed === 'encrypted'}
+              Diese Mail ist verschlüsselt. Halcyon kann sie noch nicht öffnen, deshalb siehst du hier keinen Text.
+            {:else}
+              Diese Mail ist in eine digitale Signatur verpackt. Halcyon kann sie noch nicht auspacken, deshalb siehst
+              du hier keinen Text.
+            {/if}
+          </span>
         </div>
       {/if}
 

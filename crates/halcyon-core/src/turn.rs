@@ -189,7 +189,7 @@ const MACHINE_LOCAL_TOKENS: &[&str] = &[
 ];
 
 /// True when the local part of `email` looks like a no-reply/bulk address.
-fn is_machine_local_part(email: &str) -> bool {
+pub fn is_noreply_address(email: &str) -> bool {
     let local = email.split('@').next().unwrap_or("");
     if local.is_empty() {
         return false;
@@ -216,7 +216,7 @@ fn is_machine_local_part(email: &str) -> bool {
 pub fn is_machine_mail(header: &MessageHeader, from_email: &str) -> bool {
     header.list_id.is_some()
         || !header.list_unsubscribe.is_empty()
-        || is_machine_local_part(from_email)
+        || is_noreply_address(from_email)
 }
 
 /// Learned interaction counts for one sender. Fractional because they decay
