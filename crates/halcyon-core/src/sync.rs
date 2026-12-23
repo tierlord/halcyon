@@ -66,6 +66,8 @@ pub struct SyncReport {
     pub bodies: usize,
     /// Local changes sent to the server.
     pub changes_sent: usize,
+    /// Local changes the server refused for good; its state counts again.
+    pub changes_refused: usize,
     /// Messages removed because they are gone from the server.
     pub removed: usize,
     /// Messages whose flags changed on the server.
@@ -85,14 +87,20 @@ pub async fn sync_account(
     tracing::debug!(account = %account.email, ?caps, "logged in");
 
     // Local changes first, so the flag sync below cannot undo them.
-    let changes_sent = flush_changes(store, &mut session, &caps, account.id).await?;
+    let flushed = flush_changes(store, &mut session, &caps, account.id).await?;
 
     let remote = imap::list_folders(&mut session).await?;
+    // Every account has an inbox. An empty list is a server hiccup, and
+    // taking it at its word would drop all local mail of the account.
+    if remote.is_empty() {
+        return Err(crate::Error::Other("the server listed no folders".into()));
+    }
     let paths: Vec<String> = remote.iter().map(|f| f.path.clone()).collect();
     store.retain_folders(account.id, &paths)?;
 
     let mut report = SyncReport {
-        changes_sent,
+        changes_sent: flushed.sent,
+        changes_refused: flushed.refused,
         ..SyncReport::default()
     };
     for rf in &remote {
@@ -134,10 +142,8 @@ pub async fn sync_account(
                     error: &e,
                 });
                 report.failed_folders.push((rf.path.clone(), e.to_string()));
-                if matches!(
-                    e,
-                    crate::Error::Imap(async_imap::error::Error::ConnectionLost)
-                ) {
+                // On a broken connection every other folder fails too.
+                if !is_refusal(&e) {
                     break;
                 }
             }
@@ -182,6 +188,7 @@ async fn sync_folder(
         .ok_or_else(|| crate::Error::Other(format!("folder {path} vanished")))?;
     let last_seen = folder.last_seen_uid;
     let mut result = FolderResult::default();
+    let mut restore: Vec<u32> = Vec::new();
 
     // Changes to messages we already have: deletions and flags.
     if last_seen > 0 {
@@ -191,6 +198,18 @@ async fn sync_folder(
             session.uid_search("ALL").await?.into_iter().collect()
         };
         result.removed = store.delete_missing(folder_id, &existing, last_seen)?;
+        restore = store.missing_locally(folder_id, &existing, last_seen)?;
+        if !restore.is_empty() {
+            // Another connection may just have deleted them on the server;
+            // NOOP brings this session up to date before asking again.
+            session.noop().await?;
+            restore = session
+                .uid_search(format!("UID {}", uid_set(&restore)))
+                .await?
+                .into_iter()
+                .filter(|uid| *uid <= last_seen)
+                .collect();
+        }
 
         let unchanged = caps.condstore
             && folder.highest_modseq.is_some()
@@ -227,6 +246,7 @@ async fn sync_folder(
         .await?
         .into_iter()
         .filter(|&uid| uid > last_seen)
+        .chain(restore)
         .collect();
     // Newest first, so the user sees recent mail while older mail loads.
     uids.sort_unstable_by(|a, b| b.cmp(a));
@@ -267,8 +287,27 @@ async fn sync_folder(
     Ok(result)
 }
 
-/// Sends queued local changes of one account. Changes that fail are kept
-/// and retried on later syncs (a few times). Returns how many were sent.
+/// Whether the server answered and refused (`NO`, `BAD`), as opposed to a
+/// connection that broke: only a refusal says something about the command.
+fn is_refusal(e: &crate::Error) -> bool {
+    use async_imap::error::Error as E;
+    matches!(
+        e,
+        crate::Error::Imap(E::No(_) | E::Bad(_) | E::Validate(_) | E::Append)
+    )
+}
+
+/// What became of the queued local changes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlushReport {
+    pub sent: usize,
+    /// Refused so often that they were given up.
+    pub refused: usize,
+}
+
+/// Sends queued local changes of one account. A change the server refuses is
+/// tried again on later syncs (a few times); a broken connection ends the run
+/// without counting against any change.
 pub async fn flush_changes(
     // `&mut` although only reading and writing rows: it keeps the future
     // `Send` (a shared reference would need the connection to be `Sync`).
@@ -276,19 +315,38 @@ pub async fn flush_changes(
     session: &mut ImapSession,
     caps: &Capabilities,
     account_id: i64,
-) -> Result<usize> {
+) -> Result<FlushReport> {
     let ops = store.pending_ops(account_id)?;
-    let mut sent = 0;
+    let mut report = FlushReport::default();
     let mut selected: Option<String> = None;
+    let mut uid_validity = 0;
     let mut keywords_ok = false;
     for op in ops {
         if selected.as_deref() != Some(op.folder_path.as_str()) {
-            let mailbox = session.select(&op.folder_path).await?;
+            selected = None;
+            let mailbox = match session.select(&op.folder_path).await {
+                Ok(m) => m,
+                // The folder is gone or locked: that must not hold up the
+                // changes in other folders.
+                Err(e) => {
+                    refused(store, &mut report, op.id, e.into())?;
+                    continue;
+                }
+            };
+            uid_validity = mailbox.uid_validity.unwrap_or(0);
             keywords_ok = imap::allows_keywords(&mailbox.permanent_flags);
             if let Some(folder) = store.folder_by_path(account_id, &op.folder_path)? {
                 store.set_folder_keywords(folder.id, keywords_ok)?;
             }
             selected = Some(op.folder_path.clone());
+        }
+        // The server numbered the folder anew: this UID may be a different
+        // message now. The change is lost, but no other mail gets hurt.
+        if op.uid_validity.is_some_and(|v| v != uid_validity) {
+            tracing::warn!(op = op.id, "folder was renumbered, change dropped");
+            store.complete_op(op.id)?;
+            report.refused += 1;
+            continue;
         }
         // Queued while the folder still seemed to allow keywords; the server
         // would answer NO and the op would burn its retries for nothing.
@@ -299,22 +357,25 @@ pub async fn flush_changes(
         match apply_change(session, caps, op.uid, &op.change).await {
             Ok(()) => {
                 store.complete_op(op.id)?;
-                sent += 1;
+                report.sent += 1;
             }
-            Err(e) => {
-                tracing::warn!(op = op.id, error = %e, "could not send change");
-                store.fail_op(op.id, &e.to_string())?;
-                // A broken connection fails every following op too.
-                if matches!(
-                    e,
-                    crate::Error::Imap(async_imap::error::Error::ConnectionLost)
-                ) {
-                    return Err(e);
-                }
-            }
+            Err(e) => refused(store, &mut report, op.id, e)?,
         }
     }
-    Ok(sent)
+    Ok(report)
+}
+
+/// Books a failed change; an error that is not the server's refusal ends the
+/// run.
+fn refused(store: &mut Store, report: &mut FlushReport, op_id: i64, e: crate::Error) -> Result<()> {
+    if !is_refusal(&e) {
+        return Err(e);
+    }
+    tracing::warn!(op = op_id, error = %e, "the server refused a change");
+    if store.reject_op(op_id, &e.to_string())? {
+        report.refused += 1;
+    }
+    Ok(())
 }
 
 async fn apply_change(
@@ -337,22 +398,14 @@ async fn apply_change(
                 Ok(())
             } else {
                 session.uid_copy(&uid, target).await?;
-                store_flags(session, &uid, "+FLAGS.SILENT (\\Deleted)").await?;
-                expunge(session, caps, &uid).await
+                delete_uids(session, caps, &uid).await
             }
         }
-        PendingChange::Expunge => {
-            store_flags(session, &uid, "+FLAGS.SILENT (\\Deleted)").await?;
-            expunge(session, caps, &uid).await
-        }
+        PendingChange::Expunge => delete_uids(session, caps, &uid).await,
         PendingChange::MarkAllSeen => {
             store_flags(session, &format!("1:{uid}"), "+FLAGS.SILENT (\\Seen)").await
         }
-        PendingChange::EmptyUpTo => {
-            let range = format!("1:{uid}");
-            store_flags(session, &range, "+FLAGS.SILENT (\\Deleted)").await?;
-            expunge(session, caps, &range).await
-        }
+        PendingChange::EmptyUpTo => delete_uids(session, caps, &format!("1:{uid}")).await,
     }
 }
 
@@ -361,13 +414,34 @@ async fn store_flags(session: &mut ImapSession, uid: &str, query: &str) -> Resul
     Ok(())
 }
 
-/// With UIDPLUS only this message is expunged; without it EXPUNGE removes
-/// every message marked deleted in the folder, as other clients expect.
-async fn expunge(session: &mut ImapSession, caps: &Capabilities, uid: &str) -> Result<()> {
+/// Deletes the messages of a UID set for good – and only those. Without
+/// UIDPLUS a server can only expunge everything marked deleted, including
+/// what another program marked and still shows; that mark is taken off for
+/// the moment and put back. If the connection breaks in between, those mails
+/// lose their mark but nothing else.
+pub(crate) async fn delete_uids(
+    session: &mut ImapSession,
+    caps: &Capabilities,
+    set: &str,
+) -> Result<()> {
     if caps.uidplus {
-        let _: Vec<_> = session.uid_expunge(uid).await?.try_collect().await?;
-    } else {
-        let _: Vec<_> = session.expunge().await?.try_collect().await?;
+        store_flags(session, set, "+FLAGS.SILENT (\\Deleted)").await?;
+        let _: Vec<_> = session.uid_expunge(set).await?.try_collect().await?;
+        return Ok(());
+    }
+    let others: Vec<u32> = session
+        .uid_search(format!("DELETED NOT UID {set}"))
+        .await?
+        .into_iter()
+        .collect();
+    let others = uid_set(&others);
+    if !others.is_empty() {
+        store_flags(session, &others, "-FLAGS.SILENT (\\Deleted)").await?;
+    }
+    store_flags(session, set, "+FLAGS.SILENT (\\Deleted)").await?;
+    let _: Vec<_> = session.expunge().await?.try_collect().await?;
+    if !others.is_empty() {
+        store_flags(session, &others, "+FLAGS.SILENT (\\Deleted)").await?;
     }
     Ok(())
 }
@@ -489,6 +563,9 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// The answer to ending an IDLE comes at once, or the connection is dead.
+const IDLE_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// How long one IDLE lasts before it is renewed. RFC 2177 asks clients to
 /// re-issue IDLE at least every 29 minutes; many NAT routers drop idle TCP
 /// connections much sooner, so stay well below.
@@ -504,10 +581,14 @@ pub async fn idle_wait(
     use async_imap::extensions::idle::IdleResponse;
 
     let mut handle = session.idle();
+    // Silence is normal here, but must stay below the stall limit.
+    let timeout = timeout.min(imap::STALL_TIMEOUT - IDLE_END_TIMEOUT);
     handle.init().await?;
     let (wait, _stop) = handle.wait_with_timeout(timeout);
     let response = wait.await?;
-    let session = handle.done().await?;
+    let session = tokio::time::timeout(IDLE_END_TIMEOUT, handle.done())
+        .await
+        .map_err(|_| crate::Error::Other("the server stopped answering".into()))??;
     // Unsolicited responses (EXISTS, FETCH, …) queue up in a bounded
     // channel; a long-lived session must empty it or it eventually blocks.
     while session.unsolicited_responses.try_recv().is_ok() {}
@@ -520,6 +601,8 @@ pub struct InboxReport {
     pub new_messages: usize,
     pub removed: usize,
     pub flags_updated: usize,
+    /// See [`SyncReport::changes_refused`].
+    pub changes_refused: usize,
 }
 
 /// Brings only the inbox up to date: sends queued changes, then fetches new
@@ -534,7 +617,7 @@ pub async fn sync_inbox(
     caps: &Capabilities,
     account: &Account,
 ) -> Result<Option<InboxReport>> {
-    flush_changes(store, session, caps, account.id).await?;
+    let flushed = flush_changes(store, session, caps, account.id).await?;
     let Some(inbox) = store
         .folders(account.id)?
         .into_iter()
@@ -556,6 +639,7 @@ pub async fn sync_inbox(
         new_messages: r.new_messages,
         removed: r.removed,
         flags_updated: r.flags_updated,
+        changes_refused: flushed.refused,
     }))
 }
 

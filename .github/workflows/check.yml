@@ -25,7 +25,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev \
-            librsvg2-dev libayatana-appindicator3-dev libdbus-1-dev
+            librsvg2-dev libayatana-appindicator3-dev libdbus-1-dev \
+            dovecot-imapd
 
       # rustup reads rust-toolchain.toml and installs that version.
       - name: Rust
@@ -81,4 +82,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo test
+        env:
+          # Without Dovecot the tests against a real mail server skip
+          # themselves; here they have to run.
+          HALCYON_REQUIRE_DOVECOT: 1
         run: cargo test --workspace

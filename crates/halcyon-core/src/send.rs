@@ -261,10 +261,21 @@ pub async fn file_sent_copy(
     account: &Account,
     imap_credentials: &Credentials,
     sent_folder: &str,
+    message_id: &str,
     record: &[u8],
 ) -> Result<bool> {
     let (mut session, caps) = imap::login(&account.imap, imap_credentials).await?;
     if caps.gmail {
+        let _ = session.logout().await;
+        return Ok(false);
+    }
+    // An earlier attempt may have got through although its answer did not, and
+    // some providers file sent mail themselves.
+    session.examine(sent_folder).await?;
+    let there = session
+        .uid_search(format!("HEADER Message-ID \"<{message_id}>\""))
+        .await?;
+    if !there.is_empty() {
         let _ = session.logout().await;
         return Ok(false);
     }

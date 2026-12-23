@@ -27,4 +27,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

@@ -245,7 +245,28 @@ export type OutboxEvent =
   | { state: 'sent'; id: number; subject: string }
   | { state: 'retrying'; id: number; subject: string; error: string; retry_in: number }
   | { state: 'failed'; id: number; subject: string; error: string }
-  | { state: 'sent_copy_failed'; id: number; error: string }
+  /** Sent, but the copy under "Gesendet" is not there yet; it is tried again. */
+  | { state: 'sent_copy_delayed'; id: number; error: string }
+  /** Delivered and filed. */
+  | { state: 'filed'; id: number }
+
+export interface OutboxEntry {
+  id: number
+  account_id: number
+  subject: string
+  recipients: string[]
+  send_after: number
+  /** `copy_due`/`copying`: delivered, only the copy under "Gesendet" is missing. */
+  state: 'queued' | 'sending' | 'failed' | 'copy_due' | 'copying'
+  attempts: number
+  last_error: string | null
+}
+
+export interface BackupInfo {
+  name: string
+  created_at: number
+  size: number
+}
 
 export const isSeen = (m: MessageSummary) => m.header.flags.includes('\\Seen')
 export const isFlagged = (m: MessageSummary) => m.header.flags.includes('\\Flagged')

@@ -25,6 +25,9 @@
     view,
     section = 'mail',
     needsYou = false,
+    outbox = null,
+    onshowoutbox,
+    onshowsafety,
     activeEmails = [],
     onselect,
     onselectsection,
@@ -40,6 +43,10 @@
     section?: 'today' | 'invoices' | 'mail'
     /** Shows a quiet dot on "Heute" when something waits for the user. */
     needsYou?: boolean
+    /** Mail that has not left yet: null hides the entry, `failed` needs the user. */
+    outbox?: 'waiting' | 'failed' | null
+    onshowoutbox: () => void
+    onshowsafety: () => void
     /** Accounts being synced right now. */
     activeEmails?: string[]
     onselect: (v: View) => void
@@ -270,6 +277,16 @@
           class="settings-link"
           onclick={() => {
             settingsOpen = false
+            onshowsafety()
+          }}
+        >
+          Sicherung und Protokoll …
+        </button>
+        <button
+          type="button"
+          class="settings-link"
+          onclick={() => {
+            settingsOpen = false
             onshowshortcuts()
           }}
         >
@@ -322,6 +339,15 @@
         </button>
       </li>
     {/each}
+    {#if outbox}
+      <li>
+        <button class="item" onclick={onshowoutbox}>
+          <Icon name="send" />
+          <span class="label">Postausgang</span>
+          {#if outbox === 'failed'}<span class="quiet-dot" title="Eine Mail wurde nicht gesendet" aria-hidden="true"></span><span class="sr-only">, eine Mail wurde nicht gesendet</span>{/if}
+        </button>
+      </li>
+    {/if}
   </ul>
 
   <div class="section-header">

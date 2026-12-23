@@ -14,6 +14,7 @@ use crate::cases::{
     Case, CaseEvent, CaseEventPhase, CaseKey, CaseKind, CaseStatus, CaseView, EventDirection,
     NewCase, NewCaseEvent, normalize_key,
 };
+use crate::drafts::StoredDraft;
 use crate::model::{
     Account, AuthMethod, Folder, FolderRole, MessageHeader, MessageSummary, PendingChange,
     PendingOp, Security, ServerConfig,
@@ -662,6 +663,27 @@ CREATE TABLE draft_removals (
     PRIMARY KEY (account_id, message_id)
 );
 "#,
+    // 25: a queued change names its message by UID, which only means
+    // something together with the folder's UIDVALIDITY. A trigger records it,
+    // so no place that queues a change can forget. Changes that had failed too
+    // often used to stay here for good and hide the server's state; they go,
+    // and the next sync brings back what the server really has.
+    r#"
+ALTER TABLE pending_ops ADD COLUMN uid_validity INTEGER;
+UPDATE pending_ops SET uid_validity =
+    (SELECT f.uid_validity FROM folders f
+     WHERE f.account_id = pending_ops.account_id AND f.path = pending_ops.folder_path);
+UPDATE folders SET highest_modseq = NULL WHERE EXISTS
+    (SELECT 1 FROM pending_ops p
+     WHERE p.account_id = folders.account_id AND p.folder_path = folders.path AND p.attempts >= 5);
+DELETE FROM pending_ops WHERE attempts >= 5;
+CREATE TRIGGER pending_ops_validity AFTER INSERT ON pending_ops BEGIN
+    UPDATE pending_ops SET uid_validity =
+        (SELECT f.uid_validity FROM folders f
+         WHERE f.account_id = new.account_id AND f.path = new.folder_path)
+    WHERE id = new.id;
+END;
+"#,
 ];
 
 /// Result of looking up a domain in the persistent brand logo cache.
@@ -852,7 +874,8 @@ fn record_replies_to_conn(conn: &Connection, rfcs: &[&str], now: i64) -> Result<
     Ok(())
 }
 
-/// Failed changes are retried this many times, then kept for inspection.
+/// A change the server refuses is tried this many times, then given up: the
+/// server's state counts again (see `Store::reject_op`).
 const MAX_OP_ATTEMPTS: u32 = 5;
 
 /// Compression level for stored messages: fast, and mail text compresses
@@ -1749,7 +1772,8 @@ impl Store {
     /// first.
     pub fn pending_ops(&self, account_id: i64) -> Result<Vec<PendingOp>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, folder_path, uid, op, arg, attempts FROM pending_ops
+            "SELECT id, account_id, folder_path, uid, op, arg, attempts, uid_validity
+             FROM pending_ops
              WHERE account_id = ?1 AND attempts < ?2 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![account_id, MAX_OP_ATTEMPTS], |r| {
@@ -1770,6 +1794,7 @@ impl Store {
                 uid: r.get(3)?,
                 change,
                 attempts: r.get(6)?,
+                uid_validity: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1790,12 +1815,63 @@ impl Store {
         Ok(())
     }
 
-    pub fn fail_op(&self, op_id: i64, error: &str) -> Result<()> {
-        self.conn.execute(
+    /// Counts a refusal by the server. After the last attempt the change is
+    /// dropped and the folder's flags are read again, so the user sees what
+    /// the server really has instead of a change that never happened.
+    /// Returns whether the change was given up.
+    pub fn reject_op(&mut self, op_id: i64, error: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE pending_ops SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
             params![op_id, error],
         )?;
-        Ok(())
+        tx.execute(
+            "UPDATE folders SET highest_modseq = NULL WHERE EXISTS
+                (SELECT 1 FROM pending_ops p WHERE p.id = ?1 AND p.attempts >= ?2
+                   AND p.account_id = folders.account_id AND p.folder_path = folders.path)",
+            params![op_id, MAX_OP_ATTEMPTS],
+        )?;
+        let given_up = tx.execute(
+            "DELETE FROM pending_ops WHERE id = ?1 AND attempts >= ?2",
+            params![op_id, MAX_OP_ATTEMPTS],
+        )?;
+        tx.commit()?;
+        Ok(given_up > 0)
+    }
+
+    /// Messages the server has but the local folder lacks, although it was
+    /// synced past them: a deletion the server refused, for example. Those
+    /// still waiting to be deleted there are left out.
+    pub fn missing_locally(
+        &self,
+        folder_id: i64,
+        existing: &std::collections::HashSet<u32>,
+        up_to: u32,
+    ) -> Result<Vec<u32>> {
+        let mut known = self
+            .conn
+            .prepare("SELECT uid FROM messages WHERE folder_id = ?1 AND uid <= ?2")?;
+        let known: std::collections::HashSet<u32> = known
+            .query_map(params![folder_id, up_to], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut leaving = self.conn.prepare(
+            "SELECT p.uid, p.op = 'empty_up_to' FROM pending_ops p JOIN folders f
+               ON f.account_id = p.account_id AND f.path = p.folder_path
+             WHERE f.id = ?1 AND p.op IN ('move', 'expunge', 'empty_up_to')",
+        )?;
+        let leaving: Vec<(u32, bool)> = leaving
+            .query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(existing
+            .iter()
+            .copied()
+            .filter(|uid| *uid <= up_to && !known.contains(uid))
+            .filter(|uid| {
+                !leaving
+                    .iter()
+                    .any(|(u, all_below)| u == uid || (*all_below && uid <= u))
+            })
+            .collect())
     }
 
     // ----- outbox ---------------------------------------------------------
@@ -1821,18 +1897,71 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Takes a queued message back ("undo send"). Returns its draft, or
-    /// `None` if it is already being sent or gone.
-    pub fn cancel_outgoing(&self, id: i64) -> Result<Option<Draft>> {
-        let draft: Option<String> = self
-            .conn
-            .query_row(
-                "DELETE FROM outbox WHERE id = ?1 AND state = 'queued' RETURNING draft",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(draft.and_then(|d| serde_json::from_str(&d).ok()))
+    /// Takes a message that has not left yet back to the editor. Its text is
+    /// saved as a draft in the same step, so it exists somewhere at any
+    /// moment. `None` if it is being sent, already left or gone.
+    pub fn outgoing_to_draft(&mut self, id: i64, now: i64) -> Result<Option<StoredDraft>> {
+        self.in_transaction(|store| {
+            let raw: Option<String> = store
+                .conn
+                .query_row(
+                    "DELETE FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')
+                     RETURNING draft",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let draft: Draft =
+                serde_json::from_str(&raw).map_err(|e| crate::Error::Other(e.to_string()))?;
+            let draft_id = store.save_draft(None, &draft, false, now)?;
+            Ok(Some(StoredDraft {
+                id: draft_id,
+                draft,
+                updated_at: now,
+            }))
+        })
+    }
+
+    /// Throws away a message that is not being sent right now.
+    pub fn discard_outgoing(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed', 'copy_due')",
+            [id],
+        )? > 0)
+    }
+
+    /// Sends a waiting or failed message now, with a fresh set of attempts.
+    pub fn retry_outgoing(&self, id: i64, now: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE outbox SET send_after = ?2,
+                created_at = CASE WHEN state = 'failed' THEN ?2 ELSE created_at END,
+                attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END,
+                state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END
+             WHERE id = ?1 AND state IN ('queued', 'failed', 'copy_due')",
+            params![id, now],
+        )? > 0)
+    }
+
+    /// Everything that waits for another attempt is due now, e.g. because the
+    /// network is back. Messages in their "undo" window keep waiting.
+    pub fn retry_waiting_outgoing(&self, now: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE outbox SET send_after = ?1
+             WHERE send_after > ?1 AND attempts > 0 AND state IN ('queued', 'copy_due')",
+            [now],
+        )?)
+    }
+
+    /// Messages in their "undo" window leave now, because the user closes
+    /// Halcyon.
+    pub fn send_queued_now(&self, now: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE outbox SET send_after = ?1 WHERE send_after > ?1 AND state = 'queued'",
+            [now],
+        )?)
     }
 
     /// The next message due for sending, claimed atomically so it is never
@@ -1853,22 +1982,59 @@ impl Store {
                  WHERE id = (SELECT id FROM outbox WHERE state = 'queued' AND send_after <= ?1
                              ORDER BY send_after, id LIMIT 1)
                  RETURNING id, account_id, wire, record, envelope_from, envelope_to,
-                           message_id, subject, draft, attempts",
+                           message_id, subject, draft, attempts, created_at",
                 [now],
                 outbox_from_row,
             )
             .optional()?)
     }
 
-    /// When the next queued message is due, if any.
+    /// The next delivered message whose copy for the sent folder is due.
+    pub fn claim_due_copy(&self, now: i64) -> Result<Option<OutboxItem>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE outbox SET state = 'copying', attempts = attempts + 1
+                 WHERE id = (SELECT id FROM outbox WHERE state = 'copy_due' AND send_after <= ?1
+                             ORDER BY send_after, id LIMIT 1)
+                 RETURNING id, account_id, wire, record, envelope_from, envelope_to,
+                           message_id, subject, draft, attempts, created_at",
+                [now],
+                outbox_from_row,
+            )
+            .optional()?)
+    }
+
+    /// When the outbox next has something to do, if anything.
     pub fn next_outgoing_due(&self) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
-            "SELECT MIN(send_after) FROM outbox WHERE state = 'queued'",
+            "SELECT MIN(send_after) FROM outbox WHERE state IN ('queued', 'copy_due')",
             [],
             |r| r.get(0),
         )?)
     }
 
+    /// The server took the message. It is never sent again from here on; only
+    /// its copy for the sent folder is still open.
+    pub fn outgoing_delivered(&self, id: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET state = 'copy_due', attempts = 0, last_error = NULL,
+                send_after = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    /// The copy could not be filed; try again at `retry_at`.
+    pub fn retry_copy_at(&self, id: i64, error: &str, retry_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET state = 'copy_due', last_error = ?2, send_after = ?3 WHERE id = ?1",
+            params![id, error, retry_at],
+        )?;
+        Ok(())
+    }
+
+    /// Done: delivered and filed.
     pub fn finish_outgoing(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM outbox WHERE id = ?1", [id])?;
@@ -1895,31 +2061,11 @@ impl Store {
     /// the queue. The server may have received them already; a duplicate is
     /// better than a lost mail.
     pub fn requeue_interrupted_outgoing(&self) -> Result<usize> {
-        let has_interrupted: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM outbox WHERE state = 'sending')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_interrupted {
-            return Ok(0);
-        }
         Ok(self.conn.execute(
-            "UPDATE outbox SET state = 'queued' WHERE state = 'sending'",
+            "UPDATE outbox SET state = CASE state WHEN 'sending' THEN 'queued' ELSE 'copy_due' END
+             WHERE state IN ('sending', 'copying')",
             [],
         )?)
-    }
-
-    /// A failed message back to the editor (it leaves the outbox).
-    pub fn take_failed_outgoing(&self, id: i64) -> Result<Option<Draft>> {
-        let draft: Option<String> = self
-            .conn
-            .query_row(
-                "DELETE FROM outbox WHERE id = ?1 AND state = 'failed' RETURNING draft",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(draft.and_then(|d| serde_json::from_str(&d).ok()))
     }
 
     /// Everything in the outbox, for the UI.
@@ -3717,6 +3863,8 @@ pub struct OutboxItem {
     pub subject: String,
     pub draft: Draft,
     pub attempts: u32,
+    /// When the user pressed "Senden".
+    pub created_at: i64,
 }
 
 /// Outbox state for the UI.
@@ -3727,7 +3875,8 @@ pub struct OutboxEntry {
     pub subject: String,
     pub recipients: Vec<String>,
     pub send_after: i64,
-    /// `queued`, `sending` or `failed`.
+    /// `queued`, `sending`, `failed`; once delivered `copy_due` or `copying`
+    /// until the copy is in the sent folder.
     pub state: String,
     pub attempts: u32,
     pub last_error: Option<String>,
@@ -3748,6 +3897,7 @@ fn outbox_from_row(r: &Row<'_>) -> rusqlite::Result<OutboxItem> {
         subject: r.get("subject")?,
         draft: serde_json::from_str(&draft).unwrap_or_default(),
         attempts: r.get("attempts")?,
+        created_at: r.get("created_at")?,
     })
 }
 
@@ -3989,7 +4139,7 @@ fn case_key_from_row(row: &Row<'_>) -> rusqlite::Result<CaseKey> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn migration_22_maps_old_targets_and_keeps_exceptions() {
@@ -4081,7 +4231,7 @@ mod tests {
     }
     use super::*;
 
-    fn account(email: &str) -> Account {
+    pub(crate) fn account(email: &str) -> Account {
         Account {
             id: 0,
             email: email.into(),
@@ -4097,7 +4247,7 @@ mod tests {
         }
     }
 
-    fn header(uid: u32, subject: &str, from: &str, date: i64) -> MessageHeader {
+    pub(crate) fn header(uid: u32, subject: &str, from: &str, date: i64) -> MessageHeader {
         MessageHeader {
             uid,
             subject: Some(subject.into()),
@@ -4648,7 +4798,7 @@ mod tests {
 
         // Failing ops are retried a limited number of times.
         for _ in 0..MAX_OP_ATTEMPTS {
-            store.fail_op(ops[0].id, "boom").unwrap();
+            store.reject_op(ops[0].id, "boom").unwrap();
         }
         assert!(store.pending_ops(a.id).unwrap().is_empty());
         assert!(!store.has_pending_ops().unwrap());
@@ -4679,7 +4829,7 @@ mod tests {
 
     #[test]
     fn outbox_supports_undo_and_never_sends_twice() {
-        let store = Store::open_in_memory().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
         let a = store.add_account(&account("a@example.org")).unwrap();
         let draft = Draft {
             account_id: a.id,
@@ -4696,7 +4846,10 @@ mod tests {
         // Undo within the window returns the draft.
         let id = store.queue_outgoing(&draft, &built, 100).unwrap();
         assert!(store.claim_due_outgoing(99).unwrap().is_none());
-        assert_eq!(store.cancel_outgoing(id).unwrap().unwrap().subject, "Hallo");
+        let back = store.outgoing_to_draft(id, 50).unwrap().unwrap();
+        assert_eq!(back.draft.subject, "Hallo");
+        // The text is saved as a draft in the same step.
+        assert_eq!(store.drafts().unwrap()[0].id, back.id);
         assert!(store.outbox().unwrap().is_empty());
 
         // Once claimed, it cannot be cancelled or claimed again.
@@ -4705,7 +4858,7 @@ mod tests {
         let item = store.claim_due_outgoing(100).unwrap().unwrap();
         assert_eq!(item.id, id);
         assert_eq!(item.built.wire, built.wire);
-        assert!(store.cancel_outgoing(id).unwrap().is_none());
+        assert!(store.outgoing_to_draft(id, 50).unwrap().is_none());
         assert!(store.claim_due_outgoing(1000).unwrap().is_none());
 
         // Temporary failure: back in the queue at the retry time.
@@ -4722,7 +4875,10 @@ mod tests {
         store.fail_outgoing(item.id, "550 rejected", None).unwrap();
         assert_eq!(store.outbox().unwrap()[0].state, "failed");
         assert!(store.claim_due_outgoing(10_000).unwrap().is_none());
-        assert!(store.take_failed_outgoing(item.id).unwrap().is_some());
+        assert!(store.retry_outgoing(item.id, 300).unwrap());
+        let item = store.claim_due_outgoing(300).unwrap().unwrap();
+        store.fail_outgoing(item.id, "550 rejected", None).unwrap();
+        assert!(store.outgoing_to_draft(item.id, 50).unwrap().is_some());
         assert!(store.outbox().unwrap().is_empty());
     }
 

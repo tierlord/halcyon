@@ -11,7 +11,10 @@
 
 mod clipboard;
 mod drafts;
+mod logfile;
+mod network;
 mod outbox;
+mod safety;
 mod watch;
 
 use std::collections::HashMap;
@@ -51,6 +54,7 @@ struct AppState {
     watchers: watch::Watchers,
     outbox: outbox::Outbox,
     drafts: drafts::DraftSync,
+    closing: safety::Closing,
     logo_semaphore: tokio::sync::Semaphore,
     /// The case linker is running …
     linking: AtomicBool,
@@ -704,7 +708,10 @@ async fn run_sync(app: &AppHandle, db_path: &std::path::Path) -> usize {
         })
         .await;
         match result {
-            Ok(report) => total_new += report.new_messages,
+            Ok(report) => {
+                total_new += report.new_messages;
+                report_refused(app, &account.email, report.changes_refused);
+            }
             Err(e) => emit(SyncUpdate::Failed {
                 email: email.clone(),
                 error: e.to_string(),
@@ -953,32 +960,41 @@ fn send_message(
     Ok(SendTicket { id, send_after })
 }
 
-/// "Rückgängig": takes a message back while it is still waiting. Returns its
-/// draft for the editor, or `None` if it already left.
+/// "Rückgängig" or "Bearbeiten": a message that has not left goes back to the
+/// editor, saved as a draft. `None` if it is already on its way.
 #[tauri::command]
-fn cancel_send(
+fn take_back(
     state: State<'_, AppState>,
     id: i64,
-) -> CmdResult<Option<halcyon_core::send::Draft>> {
+) -> CmdResult<Option<halcyon_core::drafts::StoredDraft>> {
     state
         .store
         .lock()
         .map_err(err)?
-        .cancel_outgoing(id)
+        .outgoing_to_draft(id, outbox::now())
         .map_err(err)
 }
 
-/// A message that failed for good, back to the editor.
+/// "Jetzt versuchen" in the outbox.
 #[tauri::command]
-fn take_failed(
-    state: State<'_, AppState>,
-    id: i64,
-) -> CmdResult<Option<halcyon_core::send::Draft>> {
+fn retry_outgoing(state: State<'_, AppState>, id: i64) -> CmdResult<bool> {
+    let due = state
+        .store
+        .lock()
+        .map_err(err)?
+        .retry_outgoing(id, outbox::now())
+        .map_err(err)?;
+    state.outbox.wake.notify_one();
+    Ok(due)
+}
+
+#[tauri::command]
+fn discard_outgoing(state: State<'_, AppState>, id: i64) -> CmdResult<bool> {
     state
         .store
         .lock()
         .map_err(err)?
-        .take_failed_outgoing(id)
+        .discard_outgoing(id)
         .map_err(err)
 }
 
@@ -1245,10 +1261,33 @@ async fn run_flush(app: &AppHandle) {
             sent
         }
         .await;
-        if let Err(e) = result {
-            report(&account.email, e.to_string());
+        match result {
+            Ok(done) => report_refused(app, &account.email, done.refused),
+            Err(e) => report(&account.email, e.to_string()),
         }
     }
+}
+
+/// Tells the user about changes the server would not take: the mail is back
+/// or looks as before, and without a word that would seem like a bug.
+pub(crate) fn report_refused(app: &AppHandle, email: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let what = match count {
+        1 => "eine Änderung".to_string(),
+        n => format!("{n} Änderungen"),
+    };
+    let _ = app.emit(
+        "sync",
+        SyncUpdate::Failed {
+            email: email.to_string(),
+            error: format!(
+                "Der Server hat {what} (gelöscht, gelesen, markiert) nicht angenommen. \
+                 Halcyon zeigt wieder den Stand des Servers."
+            ),
+        },
+    );
 }
 
 fn now_unix_secs() -> i64 {
@@ -1976,13 +2015,16 @@ struct StartupFailure {
     path: String,
 }
 
-struct StartupState(Option<StartupFailure>);
+struct StartupState {
+    db_path: PathBuf,
+    failure: Option<StartupFailure>,
+}
 
 /// Asked first by the front end: `Some` means the database could not be
 /// opened, and the window shows that instead of the mail.
 #[tauri::command]
 fn startup_error(state: State<'_, StartupState>) -> Option<StartupFailure> {
-    state.0.clone()
+    state.failure.clone()
 }
 
 fn default_db_path() -> PathBuf {
@@ -1996,17 +2038,38 @@ fn default_db_path() -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let db_path = default_db_path();
+    let log = logfile::LogWriter::new(logfile::path_for(&db_path));
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("HALCYON_LOG")
-                .unwrap_or_else(|_| "warn,rustls_platform_verifier=off".into()),
+            tracing_subscriber::EnvFilter::try_from_env("HALCYON_LOG").unwrap_or_else(|_| {
+                "warn,halcyon_core=info,halcyon_desktop_lib=info,rustls_platform_verifier=off"
+                    .into()
+            }),
         )
+        .with_ansi(false)
+        .with_writer(move || log.clone())
         .init();
+    // A crash in a background task would otherwise leave no trace.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(place = ?info.location(), "panic");
+        default_hook(info);
+    }));
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "Halcyon starts");
 
-    let db_path = default_db_path();
     // Without its database Halcyon cannot work, but it still opens a window
     // that says what went wrong instead of vanishing (see `startup_error`).
-    let mut builder = tauri::Builder::default();
+    //
+    // Only one Halcyon at a time: a second one could send a mail again that
+    // the first is just sending. This plugin has to come first.
+    let mut builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }));
     let failure = match Store::open(&db_path) {
         Ok(store) => {
             builder = builder.manage(AppState {
@@ -2018,6 +2081,7 @@ pub fn run() {
                 watchers: watch::Watchers::default(),
                 outbox: outbox::Outbox::default(),
                 drafts: drafts::DraftSync::default(),
+                closing: safety::Closing::default(),
                 logo_semaphore: tokio::sync::Semaphore::new(4),
                 linking: AtomicBool::new(false),
                 link_again: AtomicBool::new(false),
@@ -2035,8 +2099,13 @@ pub fn run() {
     };
 
     builder
-        .manage(StartupState(failure))
+        .manage(StartupState { db_path, failure })
         .plugin(tauri_plugin_notification::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                safety::close_requested(window, api);
+            }
+        })
         .setup(|app| {
             if app.try_state::<AppState>().is_none() {
                 return Ok(());
@@ -2046,6 +2115,8 @@ pub fn run() {
             watch::restart(app.handle());
             outbox::start(app.handle());
             drafts::start(app.handle());
+            network::start(app.handle());
+            safety::start_backups(app.handle());
             schedule_link(app.handle());
             begin_sync(app.handle());
             Ok(())
@@ -2074,9 +2145,20 @@ pub fn run() {
             mark_folders_read,
             empty_folder,
             send_message,
-            cancel_send,
-            take_failed,
+            take_back,
+            retry_outgoing,
+            discard_outgoing,
             outbox_list,
+            safety::prepare_close,
+            safety::cancel_close,
+            safety::close_app,
+            safety::safety_info,
+            safety::back_up_now,
+            safety::recovery_key,
+            safety::show_folder,
+            safety::adopt_recovery_key,
+            safety::restore_backup,
+            safety::restart_app,
             brand_logo,
             save_brand_logo_appearance,
             clear_brand_logos,

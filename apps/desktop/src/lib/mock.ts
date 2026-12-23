@@ -3,6 +3,7 @@
 import type {
   Draft,
   StoredDraft,
+  OutboxEntry,
   OutboxEvent,
   ReplyKind,
   BrandLogo,
@@ -651,22 +652,73 @@ export function sendMessage(draft: Draft, draftId: number | null = null) {
     pendingSends.delete(id)
     const emit = (e: OutboxEvent) => outboxHandlers.forEach((h) => h(e))
     emit({ state: 'sending', id, subject: draft.subject })
-    setTimeout(() => emit({ state: 'sent', id, subject: draft.subject }), 700)
+    setTimeout(() => {
+      emit({ state: 'sent', id, subject: draft.subject })
+      emit({ state: 'filed', id })
+    }, 700)
   }, 10_000)
   pendingSends.set(id, { draft, timer })
   return delay({ id, send_after: Math.floor(Date.now() / 1000) + 10 }, 50)
 }
 
-export function cancelSend(id: number): Promise<Draft | null> {
-  const p = pendingSends.get(id)
-  if (!p) return delay(null, 50)
-  clearTimeout(p.timer)
-  pendingSends.delete(id)
-  return delay(p.draft, 50)
+/** One mail that could not be sent, so the outbox can be looked at. */
+const failedSends = new Map<number, Draft>([
+  [
+    900,
+    {
+      account_id: 1,
+      to: [{ name: 'Jonas Weber', address: 'jonas.webr@example.org' }],
+      cc: [],
+      bcc: [],
+      subject: 'Fotos vom Wochenende',
+      body: 'Hallo Jonas,\n\nhier die Bilder.',
+      in_reply_to: null,
+      references: [],
+      reply_to_local_id: null,
+    },
+  ],
+])
+
+export function outboxList(): Promise<OutboxEntry[]> {
+  const entry = (id: number, d: Draft, state: OutboxEntry['state'], error: string | null): OutboxEntry => ({
+    id,
+    account_id: d.account_id,
+    subject: d.subject,
+    recipients: [...d.to, ...d.cc, ...d.bcc].map((r) => r.address),
+    send_after: Math.floor(Date.now() / 1000),
+    state,
+    attempts: error ? 1 : 0,
+    last_error: error,
+  })
+  return delay(
+    [
+      ...[...failedSends].map(([id, d]) => entry(id, d, 'failed', '550 5.1.1 Empfänger unbekannt')),
+      ...[...pendingSends].map(([id, p]) => entry(id, p.draft, 'queued', null)),
+    ],
+    20,
+  )
 }
 
-export function takeFailed(_id: number): Promise<Draft | null> {
-  return delay(null, 50)
+export async function takeBack(id: number): Promise<StoredDraft | null> {
+  const p = pendingSends.get(id)
+  if (p) clearTimeout(p.timer)
+  const draft = p?.draft ?? failedSends.get(id)
+  if (!draft) return delay(null, 50)
+  pendingSends.delete(id)
+  failedSends.delete(id)
+  return { id: await saveDraft(null, draft), draft, updated_at: Math.floor(Date.now() / 1000) }
+}
+
+export async function retryOutgoing(id: number): Promise<boolean> {
+  const draft = failedSends.get(id)
+  if (!draft) return false
+  failedSends.delete(id)
+  await sendMessage(draft)
+  return true
+}
+
+export function discardOutgoing(id: number): Promise<boolean> {
+  return delay(failedSends.delete(id), 20)
 }
 
 export function markFoldersRead(folderIds: number[]): Promise<number> {
