@@ -56,7 +56,7 @@ impl DbKey {
     }
 
     /// The value for `PRAGMA key` / `ATTACH … KEY`: a raw key, no stretching.
-    fn pragma_value(&self) -> String {
+    pub(crate) fn pragma_value(&self) -> String {
         format!("x'{}'", self.0)
     }
 }
@@ -145,13 +145,13 @@ fn sibling(path: &Path, tag: &str) -> PathBuf {
     path.with_file_name(format!(".{name}.{tag}"))
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
 }
 
-fn remove_with_journal(path: &Path) -> Result<()> {
+pub(crate) fn remove_with_journal(path: &Path) -> Result<()> {
     for p in [
         path.to_path_buf(),
         with_suffix(path, "-wal"),
@@ -214,6 +214,42 @@ pub fn key_for(path: &Path) -> Result<DbKey> {
         }
     };
     cache.insert(id, key.clone());
+    Ok(key)
+}
+
+/// The key as the user writes it down: groups of eight.
+pub fn recovery_key(key: &DbKey) -> String {
+    key.hex()
+        .as_bytes()
+        .chunks(8)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Puts a written-down key back into the keychain. It has to open the
+/// database or, if there is none, its newest backup.
+pub fn adopt_recovery_key(path: &Path, typed: &str) -> Result<DbKey> {
+    let hex: String = typed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    let key = DbKey::from_hex(&hex).ok_or_else(|| {
+        Error::Other("Der Schlüssel besteht aus 64 Zeichen von 0 bis 9 und a bis f.".into())
+    })?;
+    let mut candidates = vec![path.to_path_buf()];
+    let dir = crate::backup::dir_for(path);
+    candidates.extend(crate::backup::list(path)?.iter().map(|b| dir.join(&b.name)));
+    let fits = candidates.iter().any(|p| {
+        file_state(p).is_ok_and(|s| s == FileState::Encrypted)
+            && Connection::open(p).is_ok_and(|c| unlock(&c, &key).is_ok())
+    });
+    if !fits {
+        return Err(Error::Other(
+            "Der Schlüssel passt weder zur Datenbank noch zu einer Sicherung.".into(),
+        ));
+    }
+    secrets::store_database_key(&keychain_id(path).to_string_lossy(), key.hex())?;
     Ok(key)
 }
 

@@ -1,13 +1,16 @@
 //! IMAP connections: TLS / STARTTLS setup, login and header parsing.
 
 use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use async_imap::{Authenticator, Client, Session};
 use mail_parser::{Address, AddressList, MessageParser};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -17,6 +20,14 @@ use crate::model::{AuthMethod, FolderRole, MessageHeader, Security, ServerConfig
 use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// For everything from the TLS handshake to the server's greeting, and again
+/// for the login.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection on which nothing moves for this long counts as dead. A
+/// laptop that slept or changed networks keeps sockets that never report an
+/// error; without a limit a sync would wait on them for many minutes. Longer
+/// than one IDLE wait, during which silence is normal.
+pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// The header fields fetched for every message. Fetching only these instead
 /// of the full header keeps the initial sync of large mailboxes small.
@@ -26,6 +37,77 @@ pub const HEADER_FIELDS: &str = "FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID IN-
 /// Any byte stream an IMAP session can run over (plain TCP or TLS).
 pub trait ImapIo: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> ImapIo for T {}
+
+/// Fails reads and writes that make no progress for [`STALL_TIMEOUT`].
+#[derive(Debug)]
+struct StallGuard<S> {
+    inner: S,
+    /// Runs while a read or write is waiting.
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> StallGuard<S> {
+    fn new(inner: S) -> Self {
+        StallGuard {
+            inner,
+            deadline: None,
+        }
+    }
+
+    fn watch<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        progress: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if progress.is_ready() {
+            self.deadline = None;
+            return progress;
+        }
+        let deadline = self
+            .deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(STALL_TIMEOUT)));
+        if deadline.as_mut().poll(cx).is_ready() {
+            self.deadline = None;
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the server stopped answering",
+            )));
+        }
+        Poll::Pending
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for StallGuard<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.watch(cx, result)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StallGuard<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.watch(cx, result)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        self.watch(cx, result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.watch(cx, result)
+    }
+}
 
 pub type ImapSession = Session<Box<dyn ImapIo>>;
 
@@ -111,7 +193,7 @@ fn tls_connector() -> Result<TlsConnector> {
     config.clone().map(TlsConnector::from).map_err(Error::Tls)
 }
 
-async fn tls_wrap(tcp: TcpStream, host: &str) -> Result<Box<dyn ImapIo>> {
+async fn tls_wrap(tcp: StallGuard<TcpStream>, host: &str) -> Result<Box<dyn ImapIo>> {
     let name = ServerName::try_from(host.to_string())
         .map_err(|e| Error::Tls(format!("invalid host name {host:?}: {e}")))?;
     let tls = tls_connector()?
@@ -142,7 +224,31 @@ pub async fn connect(server: &ServerConfig) -> Result<Client<Box<dyn ImapIo>>> {
             server.host, server.port
         ))
     })??;
+    in_time(
+        server,
+        HANDSHAKE_TIMEOUT,
+        greet(server, StallGuard::new(tcp)),
+    )
+    .await
+}
 
+async fn in_time<T>(
+    server: &ServerConfig,
+    limit: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+        Err(Error::Other(format!(
+            "timeout waiting for {}:{}",
+            server.host, server.port
+        )))
+    })
+}
+
+async fn greet(
+    server: &ServerConfig,
+    tcp: StallGuard<TcpStream>,
+) -> Result<Client<Box<dyn ImapIo>>> {
     match server.security {
         Security::Tls => {
             let mut client = Client::new(tls_wrap(tcp, &server.host).await?);
@@ -153,7 +259,7 @@ pub async fn connect(server: &ServerConfig) -> Result<Client<Box<dyn ImapIo>>> {
             let mut plain = Client::new(Box::new(tcp) as Box<dyn ImapIo>);
             read_greeting(&mut plain).await?;
             plain.run_command_and_check_ok("STARTTLS", None).await?;
-            // The boxed stream is the TcpStream we put in; downcasting is
+            // The boxed stream is the one we put in; downcasting is
             // not possible through `dyn`, so re-wrap the raw stream instead.
             let raw = plain.into_inner();
             let tls = tls_connector()?
@@ -181,6 +287,19 @@ pub async fn login(
     credentials: &Credentials,
 ) -> Result<(ImapSession, Capabilities)> {
     let client = connect(server).await?;
+    in_time(
+        server,
+        HANDSHAKE_TIMEOUT,
+        authenticate(client, server, credentials),
+    )
+    .await
+}
+
+async fn authenticate(
+    client: Client<Box<dyn ImapIo>>,
+    server: &ServerConfig,
+    credentials: &Credentials,
+) -> Result<(ImapSession, Capabilities)> {
     let mut session = match (server.auth, credentials) {
         (AuthMethod::Password, Credentials::Password(pw)) => client
             .login(&server.username, pw)

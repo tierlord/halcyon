@@ -298,6 +298,8 @@ pub struct PendingOp {
     pub uid: u32,
     pub change: PendingChange,
     pub attempts: u32,
+    /// UIDVALIDITY the UID belongs to; `None` for a folder without one yet.
+    pub uid_validity: Option<u32>,
 }
 
 /// The header-level data the core keeps for every message.

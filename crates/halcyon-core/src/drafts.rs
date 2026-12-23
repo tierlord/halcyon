@@ -14,7 +14,6 @@
 
 use std::time::SystemTime;
 
-use futures::TryStreamExt;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
@@ -365,16 +364,7 @@ pub async fn remove_from_server(
             .await?;
         if !uids.is_empty() {
             let set = crate::sync::uid_set(&uids.into_iter().collect::<Vec<_>>());
-            let _: Vec<_> = session
-                .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
-                .await?
-                .try_collect()
-                .await?;
-            if caps.uidplus {
-                let _: Vec<_> = session.uid_expunge(&set).await?.try_collect().await?;
-            } else {
-                let _: Vec<_> = session.expunge().await?.try_collect().await?;
-            }
+            crate::sync::delete_uids(&mut session, &caps, &set).await?;
         }
         done.push(id.clone());
     }
