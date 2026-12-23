@@ -770,10 +770,13 @@
     font-weight: 650;
     line-height: 1.3;
   }
+  /* Wraps instead of squeezing: in a narrow pane a long sender name used to
+     spill over the date. */
   .sender {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
+    gap: 4px 12px;
   }
   .avatar {
     width: 40px;
@@ -807,16 +810,24 @@
     object-fit: cover;
   }
   .who {
-    flex: 1;
+    flex: 1 1 12rem;
     min-width: 0;
   }
   .name {
     font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .addr {
+    overflow-wrap: anywhere;
   }
   .addr,
-  time {
+  .sender time {
     color: var(--text-muted);
     font-size: 13px;
+  }
+  /* Right-aligned beside the sender; on its own line once the pane is narrow. */
+  .sender time {
+    margin-left: auto;
   }
   .details {
     display: grid;
@@ -914,6 +925,10 @@
   .file-size {
     color: var(--text-muted);
     white-space: nowrap;
+  }
+  /* The name gives way first, so "Speichern" stays whole. */
+  .files .small-btn {
+    flex: none;
   }
   .notice {
     display: flex;

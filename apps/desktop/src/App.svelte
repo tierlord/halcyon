@@ -355,10 +355,16 @@
     }
     todayOpenId = null
     todayExpanded = null
+    casesEntry = false
     section = next
   }
 
+  // "Vorgänge & Quellen" opens the unified inbox too; remember which entry
+  // led there so the sidebar marks only that one.
+  let casesEntry = $state(false)
+
   function selectView(v: View) {
+    casesEntry = false
     showSection('mail')
     view = v
     query = ''
@@ -969,7 +975,7 @@
     turnMap = next
   }
 
-  function dismissFromToday(d: Dismissal, label = 'Entfernt') {
+  function dismissFromToday(d: Dismissal, label = 'Ausgeblendet') {
     if (d.kind === 'case') {
       void changeCaseStatus(d.caseId, 'done')
       offerUndo({ label, undo: () => void changeCaseStatus(d.caseId, d.previous) })
@@ -1111,6 +1117,7 @@
     {view}
     {section}
     needsYou={todayModel.forYou.length > 0}
+    casesActive={casesEntry && section === 'mail' && view.kind === 'unified' && !searching}
     {activeEmails}
     onselect={(v) => {
       selectedCaseId = null
@@ -1124,6 +1131,7 @@
       selectedCaseId = null
       selectedId = null
       selectView({ kind: 'unified', role: 'inbox' })
+      casesEntry = true
     }}
     onmanageaccounts={() => (accountDialogOpen = true)}
     onshowshortcuts={() => (shortcutsOpen = true)}

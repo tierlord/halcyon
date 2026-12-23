@@ -95,7 +95,7 @@
     if (req.target.kind === 'delete') {
       // No preview scene: nothing here is "all of this kind". The undo bar
       // takes over; focus moves on when the source disappears.
-      ondelete([req.messageId], 'Gelöscht')
+      ondelete([req.messageId], 'In den Papierkorb gelegt')
       return
     }
     await open(req, req.target)
@@ -213,7 +213,7 @@
       {/each}
       <!-- Apart from the places: the bin ends the row. -->
       <div class="dstack bin" use:dropTarget={DELETE} data-dock>
-        <span class="d-front"><Icon name="trash" size={18} /> Löschen</span>
+        <span class="d-front"><Icon name="trash" size={18} /> Papierkorb</span>
       </div>
     </div>
   {/if}
