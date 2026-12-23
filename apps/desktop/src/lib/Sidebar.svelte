@@ -24,6 +24,9 @@
     view,
     section = 'mail',
     needsYou = false,
+    outbox = null,
+    onshowoutbox,
+    onshowsafety,
     activeEmails = [],
     onselect,
     onselectsection,
@@ -37,6 +40,10 @@
     section?: 'today' | 'invoices' | 'mail'
     /** Shows a quiet dot on "Heute" when something waits for the user. */
     needsYou?: boolean
+    /** Mail that has not left yet: null hides the entry, `failed` needs the user. */
+    outbox?: 'waiting' | 'failed' | null
+    onshowoutbox: () => void
+    onshowsafety: () => void
     /** Accounts being synced right now. */
     activeEmails?: string[]
     onselect: (v: View) => void
@@ -222,6 +229,17 @@
           {/each}
         </div>
         <div class="settings-sep"></div>
+        <button
+          type="button"
+          class="safety-link"
+          onclick={() => {
+            settingsOpen = false
+            onshowsafety()
+          }}
+        >
+          Sicherung und Protokoll …
+        </button>
+        <div class="settings-sep"></div>
         <div class="settings-row">
           <div class="settings-row-text">
             <span class="settings-row-title" id="auto-read-label">Automatisch als gelesen markieren</span>
@@ -287,6 +305,15 @@
         </button>
       </li>
     {/each}
+    {#if outbox}
+      <li>
+        <button class="item" onclick={onshowoutbox}>
+          <Icon name="send" />
+          <span class="label">Postausgang</span>
+          {#if outbox === 'failed'}<span class="quiet-dot" title="Eine Mail wurde nicht gesendet" aria-hidden="true"></span><span class="sr-only">, eine Mail wurde nicht gesendet</span>{/if}
+        </button>
+      </li>
+    {/if}
   </ul>
 
   <div class="section-header">
@@ -494,6 +521,20 @@
     font-size: 11px;
     color: var(--text-muted);
     line-height: 1.35;
+  }
+  .safety-link {
+    align-self: flex-start;
+    padding: 2px 0;
+    border: 0;
+    background: none;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .safety-link:hover {
+    color: var(--text);
   }
   .switch-btn {
     flex: none;

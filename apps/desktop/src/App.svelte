@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import * as api from './lib/api'
   import * as mock from './lib/mock'
   import AccountDialog from './lib/AccountDialog.svelte'
@@ -18,6 +18,9 @@
   import Invoices from './lib/Invoices.svelte'
   import MessageList from './lib/MessageList.svelte'
   import ReadingPane from './lib/ReadingPane.svelte'
+  import ClosePrompt from './lib/ClosePrompt.svelte'
+  import OutboxDialog from './lib/OutboxDialog.svelte'
+  import SafetyDialog from './lib/SafetyDialog.svelte'
   import Sidebar from './lib/Sidebar.svelte'
   import Today from './lib/Today.svelte'
   import { BundleStore } from './lib/bundleStore.svelte'
@@ -31,6 +34,7 @@
     type Draft,
     type LiveState,
     type MessageTurnInfo,
+    type OutboxEntry,
     type OutboxEvent,
     type ReplyKind,
     type MessageSummary,
@@ -580,6 +584,8 @@
   // Bumped to build the editor anew (a new message, or new text for it).
   let composerKey = $state(0)
   let composerSession = 0
+  /** The last text an editor left behind; closing waits until it is saved. */
+  let keeping: Promise<unknown> = Promise.resolve()
 
   /** `unsaved`: the text exists nowhere else, so closing the editor must keep it. */
   function openComposer(d: Draft, draftId: number | null = null, unsaved = false) {
@@ -593,6 +599,7 @@
    * replaced: a short note says where the text is.
    */
   function keptDraft(session: number, d: Draft, draftId: Promise<number | null>) {
+    keeping = draftId
     // Reported while the editor is torn down, where Svelte still shows the
     // state from before the change; look once the change is through.
     queueMicrotask(() => {
@@ -676,26 +683,95 @@
   async function send(d: Draft, draftId: number | null) {
     const ticket = await api.sendMessage(d, draftId)
     composing = null
+    void refreshOutbox()
     showToast({ kind: 'undo', id: ticket.id, until: ticket.send_after * 1000, subject: d.subject })
   }
 
   async function undoSend(id: number) {
-    const draft = await api.cancelSend(id)
-    if (draft) {
-      openComposer(draft, null, true)
+    if (await editOutgoing(id)) {
       showToast({ kind: 'info', text: 'Senden abgebrochen.' }, 3000)
     } else {
       showToast({ kind: 'info', text: 'Zu spät – die Nachricht ist schon unterwegs.' }, 4000)
     }
   }
 
+  /** Back to the editor; false if the mail is already on its way. */
+  async function editOutgoing(id: number): Promise<boolean> {
+    try {
+      const stored = await api.takeBack(id)
+      if (stored) openComposer(stored.draft, stored.id, true)
+      return stored !== null
+    } catch (e) {
+      errors = [...errors, String(e)]
+      return false
+    } finally {
+      void refreshOutbox()
+    }
+  }
+
   async function editFailed(id: number) {
-    const draft = await api.takeFailed(id)
-    if (draft) openComposer(draft, null, true)
     toast = null
+    await editOutgoing(id)
+  }
+
+  // Everything that has not left yet stays visible here, also after a restart.
+  let outbox: OutboxEntry[] = $state([])
+  let outboxOpen = $state(false)
+  let safetyOpen = $state(false)
+  // In the "undo" window the toast shows the mail already.
+  const outboxShown = $derived(outbox.filter((o) => o.state === 'failed' || o.attempts > 0))
+  async function refreshOutbox() {
+    try {
+      outbox = await api.outboxList()
+    } catch (e) {
+      errors = [...errors, String(e)]
+    }
+  }
+
+  // Closing: save the open editor, let waiting mail leave, then go.
+  let closing = $state(false)
+  /** Still under way; a mail that already failed once needs no more waiting. */
+  const leaving = $derived(
+    outbox.filter((o) => o.state === 'sending' || o.state === 'copying' || (o.state === 'queued' && o.attempts === 0) || (o.state === 'copy_due' && o.attempts === 0)),
+  )
+  /** Mail that did not make it while the user was closing. */
+  let stuckBefore = new Set<number>()
+  const stuck = $derived(
+    closing ? outbox.filter((o) => !leaving.includes(o) && !stuckBefore.has(o.id) && o.state !== 'copy_due') : [],
+  )
+
+  async function startClosing() {
+    composing = null
+    // The editor reports its text while it is torn down.
+    await tick()
+    try {
+      // Taken over first: Halcyon must not close under a slow save.
+      await refreshOutbox()
+      stuckBefore = new Set(outbox.filter((o) => o.attempts > 0 && o.state !== 'sending').map((o) => o.id))
+      await api.prepareClose()
+      if (section === 'today') saveSince()
+      await flushUndo()
+      await keeping
+      closing = true
+      await refreshOutbox()
+      await closeWhenDone()
+    } catch (e) {
+      errors = [...errors, String(e)]
+      await stayOpen()
+    }
+  }
+
+  async function closeWhenDone() {
+    if (closing && leaving.length === 0 && stuck.length === 0) await api.closeApp()
+  }
+
+  async function stayOpen() {
+    closing = false
+    await api.cancelClose()
   }
 
   function handleOutbox(e: OutboxEvent) {
+    void refreshOutbox().then(closeWhenDone)
     switch (e.state) {
       case 'sending':
         showToast({ kind: 'busy', text: 'Wird gesendet …' })
@@ -712,8 +788,9 @@
       case 'failed':
         showToast({ kind: 'failed', id: e.id, text: `„${e.subject}" wurde nicht gesendet: ${e.error}` })
         break
-      case 'sent_copy_failed':
-        errors = [...errors, `Gesendet, aber nicht unter „Gesendet" abgelegt: ${e.error}`]
+      // The outbox entry in the sidebar shows it until the copy is there.
+      case 'sent_copy_delayed':
+      case 'filed':
         break
     }
   }
@@ -760,6 +837,7 @@
       return
     }
     if (motionLab) return
+    if (outboxOpen || safetyOpen || closing) return
     if (accountDialogOpen || composing || menu || confirmEmpty) return
     const typing =
       e.target instanceof HTMLInputElement ||
@@ -886,24 +964,25 @@
     label: string
     undo: () => void
     /** Deferred part, run when the window expires (or another item is removed). */
-    commit?: () => void
+    commit?: () => void | Promise<void>
   }
   let pendingUndo = $state<PendingUndo | null>(null)
   let pendingTimer: ReturnType<typeof setTimeout> | undefined
   /** Anomalies hidden during the undo window; there is no way to restore one afterwards. */
   let hiddenAnomalies = $state<Set<number>>(new Set())
 
-  function flushUndo() {
+  /** Resolves when the deferred action is through. */
+  function flushUndo(): Promise<void> {
     clearTimeout(pendingTimer)
     const p = pendingUndo
     pendingUndo = null
-    p?.commit?.()
+    return Promise.resolve(p?.commit?.())
   }
 
   function offerUndo(p: PendingUndo) {
     flushUndo()
     pendingUndo = p
-    pendingTimer = setTimeout(flushUndo, UNDO_MS)
+    pendingTimer = setTimeout(() => void flushUndo(), UNDO_MS)
   }
 
   function undoLast() {
@@ -1065,6 +1144,7 @@
     load()
     loadCases()
     void bundleStore.loadBundles()
+    void refreshOutbox()
     const unlisteners = [
       api.onCasesChanged(() => {
         loadCases()
@@ -1073,6 +1153,7 @@
       api.onSync(handleSync),
       api.onLive((s) => (live = { ...live, [s.email]: s })),
       api.onOutbox(handleOutbox),
+      api.onCloseRequested(() => void startClosing()),
       api.onActivity((a) => (watcherActive = { ...watcherActive, [a.email]: a.active })),
       // Background changes: refresh counts and the visible list, keeping the
       // selection (load() keeps it if the message still exists).
@@ -1101,6 +1182,9 @@
     {view}
     {section}
     needsYou={todayModel.forYou.length > 0}
+    outbox={outboxShown.some((o) => o.state === 'failed') ? 'failed' : outboxShown.length ? 'waiting' : null}
+    onshowoutbox={() => (outboxOpen = true)}
+    onshowsafety={() => (safetyOpen = true)}
     {activeEmails}
     onselect={(v) => {
       selectedCaseId = null
@@ -1362,6 +1446,38 @@
 
 {#if menu}
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+{/if}
+
+{#if outboxOpen}
+  <OutboxDialog
+    entries={outbox}
+    accounts={overview?.accounts ?? []}
+    onclose={() => (outboxOpen = false)}
+    onedit={async (id) => {
+      if (await editOutgoing(id)) outboxOpen = false
+    }}
+    onretry={async (id) => {
+      await api.retryOutgoing(id)
+      await refreshOutbox()
+    }}
+    ondiscard={async (id) => {
+      await api.discardOutgoing(id)
+      await refreshOutbox()
+    }}
+  />
+{/if}
+
+{#if safetyOpen}
+  <SafetyDialog onclose={() => (safetyOpen = false)} />
+{/if}
+
+{#if closing && (leaving.length > 0 || stuck.length > 0)}
+  <ClosePrompt
+    waiting={leaving.length}
+    {stuck}
+    onstay={stayOpen}
+    onleave={() => api.closeApp()}
+  />
 {/if}
 
 {#if confirmEmpty}

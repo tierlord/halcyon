@@ -22,6 +22,8 @@ import type {
   StoredDraft,
   SyncUpdate,
   View,
+  BackupInfo,
+  OutboxEntry,
 } from './types'
 import * as mock from './mock'
 import * as bundlesMock from './bundlesMock'
@@ -255,14 +257,87 @@ export function editServerDraft(messageId: number): Promise<StoredDraft> {
   return native ? invoke('edit_server_draft', { messageId }) : mock.editServerDraft(messageId)
 }
 
-/** Takes a waiting message back; null if it already left. */
-export function cancelSend(id: number): Promise<Draft | null> {
-  return native ? invoke('cancel_send', { id }) : mock.cancelSend(id)
+/** What is waiting to be sent, could not be sent, or still lacks its sent copy. */
+export function outboxList(): Promise<OutboxEntry[]> {
+  return native ? invoke('outbox_list') : mock.outboxList()
 }
 
-/** A failed message back to the editor. */
-export function takeFailed(id: number): Promise<Draft | null> {
-  return native ? invoke('take_failed', { id }) : mock.takeFailed(id)
+/** Takes a message that has not left back as a saved draft; null if it is on its way. */
+export function takeBack(id: number): Promise<StoredDraft | null> {
+  return native ? invoke('take_back', { id }) : mock.takeBack(id)
+}
+
+/** Tries a waiting or failed message now. */
+export function retryOutgoing(id: number): Promise<boolean> {
+  return native ? invoke('retry_outgoing', { id }) : mock.retryOutgoing(id)
+}
+
+/** Throws a message away that has not left. */
+export function discardOutgoing(id: number): Promise<boolean> {
+  return native ? invoke('discard_outgoing', { id }) : mock.discardOutgoing(id)
+}
+
+/** The user closes the window; answer with `prepareClose`, then `closeApp` or `cancelClose`. */
+export async function onCloseRequested(handler: () => void): Promise<() => void> {
+  if (!native) return () => {}
+  return listen('close-requested', () => handler())
+}
+
+/** Mail in its "undo" window leaves now. */
+export function prepareClose(): Promise<void> {
+  return native ? invoke('prepare_close') : Promise.resolve()
+}
+
+export function cancelClose(): Promise<void> {
+  return native ? invoke('cancel_close') : Promise.resolve()
+}
+
+export function closeApp(): Promise<void> {
+  return native ? invoke('close_app') : Promise.resolve()
+}
+
+/** Existing backups, newest first, and where they are. */
+export function safetyInfo(): Promise<{ backups: BackupInfo[]; folder: string }> {
+  if (isTauri()) return invoke('safety_info')
+  const day = 86_400
+  const now = Math.floor(Date.now() / 1000)
+  return Promise.resolve({
+    backups: [1, 2, 3].map((d) => ({
+      name: `halcyon-${now - d * day}.backup.db`,
+      created_at: now - d * day,
+      size: 38_000_000,
+    })),
+    folder: '~/.local/share/halcyon/backups',
+  })
+}
+
+export function backUpNow(): Promise<BackupInfo> {
+  return native
+    ? invoke('back_up_now')
+    : Promise.resolve({ name: 'halcyon.backup.db', created_at: Math.floor(Date.now() / 1000), size: 38_000_000 })
+}
+
+/** The key to write down; it opens the database and its backups. */
+export function recoveryKey(): Promise<string> {
+  return native ? invoke('recovery_key') : Promise.resolve(Array(8).fill('0a1b2c3d').join(' '))
+}
+
+export function showFolder(what: 'log' | 'backups'): Promise<void> {
+  return native ? invoke('show_folder', { what }) : Promise.resolve()
+}
+
+/** After a failed start only. */
+export function adoptRecoveryKey(key: string): Promise<void> {
+  return isTauri() ? invoke('adopt_recovery_key', { key }) : Promise.resolve()
+}
+
+/** After a failed start only; the current file is kept under another name. */
+export function restoreBackup(name: string): Promise<void> {
+  return isTauri() ? invoke('restore_backup', { name }) : Promise.resolve()
+}
+
+export function restartApp(): Promise<void> {
+  return isTauri() ? invoke('restart_app') : Promise.resolve()
 }
 
 export async function onOutbox(handler: (e: OutboxEvent) => void): Promise<() => void> {

@@ -28,6 +28,11 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const OTHER_FOLDERS: Duration = Duration::from_secs(2 * 60);
 const BACKOFF_START: Duration = Duration::from_secs(20);
 const BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
+/// A connection that held this long was a good one: the next break starts
+/// again with the shortest pause.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// The first full sync of a new account is still creating its folders.
+const FIRST_SYNC_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Watchers {
@@ -86,10 +91,15 @@ pub fn restart(app: &AppHandle) {
 async fn watch(app: AppHandle, account: Account) {
     let mut backoff = BACKOFF_START;
     loop {
+        let started = std::time::Instant::now();
         let error = match watch_connected(&app, &account).await {
             Ok(()) => "Verbindung beendet".to_string(),
             Err(e) => e,
         };
+        if started.elapsed() >= STABLE_AFTER {
+            backoff = BACKOFF_START;
+        }
+        tracing::info!(account = account.id, error, "connection ended");
         let _ = app.emit(
             "live",
             LiveState::Offline {
@@ -148,6 +158,7 @@ async fn watch_connected(app: &AppHandle, account: &Account) -> Result<(), Strin
             activity(false);
             match synced.map_err(|e| e.to_string())? {
                 Some(report) => {
+                    crate::report_refused(app, &account.email, report.changes_refused);
                     // Notify before `changed` starts the linker: its filing
                     // pass may mark order or invoice mail read, and the
                     // notification only looks at unread mail.
@@ -163,7 +174,7 @@ async fn watch_connected(app: &AppHandle, account: &Account) -> Result<(), Strin
                 }
                 // Never fully synced yet: the regular sync creates the folders.
                 None => {
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    tokio::time::sleep(FIRST_SYNC_WAIT).await;
                     continue;
                 }
             }

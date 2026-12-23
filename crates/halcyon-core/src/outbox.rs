@@ -12,7 +12,7 @@ use crate::imap::Credentials;
 use crate::model::{Account, FolderRole};
 use crate::send;
 use crate::store::{Interaction, OutboxItem, Store};
-use crate::{Result, oauth};
+use crate::{Error, Result, oauth};
 
 /// Longest pause between two attempts.
 const MAX_RETRY_PAUSE: i64 = 15 * 60;
@@ -219,14 +219,14 @@ async fn file_copy(
     now: i64,
     emit: &mut (impl FnMut(OutboxEvent) + Send),
 ) -> Result<()> {
+    let account = account_of(store, &item)?;
+    let folder = store
+        .folders(item.account_id)?
+        .into_iter()
+        .find(|f| f.role == Some(FolderRole::Sent));
     let result = async {
-        let account = account_of(store, &item)?
-            .ok_or_else(|| crate::Error::Other("Konto nicht gefunden".into()))?;
-        let folder = store
-            .folders(account.id)?
-            .into_iter()
-            .find(|f| f.role == Some(FolderRole::Sent))
-            .ok_or_else(|| crate::Error::Other("kein Gesendet-Ordner gefunden".into()))?;
+        let account = account.ok_or_else(|| Error::Other("Konto nicht gefunden".into()))?;
+        let folder = folder.ok_or_else(|| Error::Other("kein Gesendet-Ordner gefunden".into()))?;
         let login = credentials.imap(&account).await?;
         send::file_sent_copy(
             &account,
