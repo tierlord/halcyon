@@ -54,6 +54,9 @@ Ruhe im Posteingang.
 
 **Rund um die Mail**
 
+- **Mehrere auf einmal:** in der Mailliste Mails ankreuzen (oder mit Strg und
+  Umschalt anklicken) und zusammen löschen, als gelesen oder mit Stern
+  markieren oder in den Spam-Ordner legen, mit Rückgängig.
 - **Vorgänge:** Bestellung → Versand → Zustellung → Rechnung als ein Ablauf,
   auch wenn einzelne Mails schon gelöscht wurden.
 - **Rechnungen:** jede Rechnung mit eigener Belegkopie, Bezahlt-Haken,

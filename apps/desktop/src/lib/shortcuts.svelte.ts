@@ -63,6 +63,16 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     ],
   },
   {
+    title: 'Mehrere auswählen',
+    items: [
+      { keys: [['Strg', 'Klick'], ['x']], label: 'Mail dazunehmen oder weglassen' },
+      { keys: [['Umschalt', 'Klick']], label: 'Alles bis hierher auswählen' },
+      { keys: [['Umschalt', '↓'], ['Umschalt', '↑']], label: 'Auswahl erweitern' },
+      { keys: [['Strg', 'A']], label: 'Alle in der Liste auswählen' },
+      { keys: [['Esc']], label: 'Auswahl aufheben' },
+    ],
+  },
+  {
     title: 'Ordnen',
     items: [
       { keys: [['u']], label: 'Gelesen / ungelesen' },
