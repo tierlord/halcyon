@@ -395,7 +395,7 @@ mod tests {
             body: "Hallo".into(),
             ..Draft::default()
         };
-        let built = build(&draft, &account(), SystemTime::UNIX_EPOCH).unwrap();
+        let built = build(&draft, &[], &account(), SystemTime::UNIX_EPOCH).unwrap();
         let wire = String::from_utf8(built.wire).unwrap();
         assert!(wire.starts_with("To: undisclosed-recipients:;\r\n"));
         assert!(!wire.contains("geheim@example.org"));
