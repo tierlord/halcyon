@@ -508,6 +508,20 @@
         </div>
       {/if}
 
+      {#if view?.rendered.sealed}
+        <div class="hint">
+          <Icon name="warning" />
+          <span>
+            {#if view.rendered.sealed === 'encrypted'}
+              Diese Mail ist verschlüsselt. Halcyon kann sie noch nicht öffnen, deshalb siehst du hier keinen Text.
+            {:else}
+              Diese Mail ist in eine digitale Signatur verpackt. Halcyon kann sie noch nicht auspacken, deshalb siehst
+              du hier keinen Text.
+            {/if}
+          </span>
+        </div>
+      {/if}
+
       {#if files.length}
         <ul class="files" aria-label="Anhänge">
           {#each files as file (file.part)}

@@ -7,6 +7,7 @@
 pub mod assignments;
 pub mod autoconfig;
 pub mod backup;
+mod body;
 pub mod brand;
 pub mod bundles;
 pub mod cases;

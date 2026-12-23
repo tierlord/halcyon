@@ -20,11 +20,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
-use mail_parser::{MessageParser, PartKind};
+use mail_parser::{MessageParser, MessageRef, PartId, PartKind};
 use regex::Regex;
 use serde::Serialize;
 
-/// Inline images larger than this are not embedded into the document.
+use crate::body;
+
+/// Inline images larger than this are not embedded into the document. They
+/// are listed as attachments instead, so they can still be seen and saved.
 const MAX_INLINE_IMAGE: usize = 5 * 1024 * 1024;
 
 /// What a message consists of, without rendering.
@@ -33,11 +36,27 @@ pub struct MessageContent {
     /// The plain-text body, if the message has one (or the text derived from
     /// HTML, so search and classification always have text).
     pub text: Option<String>,
-    /// The original HTML body, if the message has one.
+    /// The original HTML body, if the message has one. If it has several body
+    /// parts (text, an attachment, more text), this is all of them in order.
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// Why there is no text to show although the message has some.
+    pub sealed: Option<Sealed>,
+    /// The body parts behind `html`. Each is cleaned on its own, so a broken
+    /// one (an unclosed comment, say) cannot swallow the next.
+    html_parts: Vec<String>,
     /// `cid:` → `data:` URI for images referenced by the HTML body.
     inline_images: HashMap<String, String>,
+}
+
+/// A message whose text is wrapped in a format Halcyon cannot open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sealed {
+    /// Encrypted with S/MIME or OpenPGP.
+    Encrypted,
+    /// Readable for everyone, but packed into an S/MIME signature.
+    Signed,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -57,27 +76,78 @@ pub fn parse(raw: &[u8]) -> MessageContent {
         return MessageContent::default();
     };
 
-    let html = msg
-        .html_body()
-        .find(|p| matches!(p.kind(), PartKind::Html))
-        .and_then(|p| p.text().map(Cow::into_owned));
-    // mail-parser derives text from HTML when there is no text part, which
-    // is what search and classification want.
-    let text = msg.body_text(0).map(Cow::into_owned);
-
-    let referenced_cids: Vec<String> = html
-        .as_deref()
-        .map(|h| {
-            RE_CID
-                .captures_iter(h)
-                .map(|c| c[1].to_ascii_lowercase())
-                .collect()
+    let root = msg.root();
+    let (mut html_parts, picture_ids): (Vec<String>, Vec<_>) =
+        html_parts(&root).into_iter().unzip();
+    // Text is derived from HTML when there is no text part, which is what
+    // search and classification want.
+    let text = root
+        .text_body()
+        .filter_map(|p| {
+            let text = body::part_text(&p)?;
+            Some(match p.kind() {
+                PartKind::Html => mail_parser::decoders::html::html_to_text(&text),
+                _ => text,
+            })
         })
-        .unwrap_or_default();
+        .reduce(|mut all, next| {
+            if !all.ends_with('\n') {
+                all.push('\n');
+            }
+            all.push('\n');
+            all.push_str(&next);
+            all
+        });
+
+    // A picture between two pieces of text belongs to the body and is not
+    // among the parser's attachments; it still has to be savable.
+    let mut parts: Vec<_> = msg.attachments().collect();
+    for part in root.html_body().filter(|p| !p.is_text()) {
+        if parts.iter().all(|p| p.id() != part.id()) {
+            parts.push(part);
+        }
+    }
+    parts.sort_by_key(|p| p.id());
+
+    // Images embedded by address get a Content-ID of our own.
+    let mut location_cids = HashMap::new();
+    for part in &parts {
+        if let Some(location) = part.content_location().filter(|l| !l.trim().is_empty()) {
+            let cid = format!("halcyon-location-{}", part.id());
+            for html in &mut html_parts {
+                if let Some(linked) = body::link_location(html, location.trim(), &cid) {
+                    *html = linked;
+                    location_cids.insert(part.id(), cid.clone());
+                }
+            }
+        }
+    }
+
+    let referenced_cids: Vec<String> = html_parts
+        .iter()
+        .flat_map(|h| RE_CID.captures_iter(h))
+        .map(|c| body::cid_key(&c[1]))
+        .collect();
+
+    // Pictures the HTML places itself must not appear a second time below it.
+    let placed: Vec<_> = parts
+        .iter()
+        .filter(|p| {
+            location_cids.contains_key(&p.id())
+                || p.content_id()
+                    .is_some_and(|c| referenced_cids.contains(&body::cid_key(c)))
+        })
+        .map(|p| Some(p.id()))
+        .collect();
+    let mut ids = picture_ids.iter();
+    html_parts.retain(|_| {
+        ids.next()
+            .is_none_or(|id| id.is_none() || !placed.contains(id))
+    });
 
     let mut attachments = Vec::new();
     let mut inline_images = HashMap::new();
-    for part in msg.attachments() {
+    for part in parts {
         let mime_type = part
             .content_type()
             .map(|ct| match ct.subtype() {
@@ -86,37 +156,95 @@ pub fn parse(raw: &[u8]) -> MessageContent {
             })
             .unwrap_or_else(|| "application/octet-stream".into())
             .to_ascii_lowercase();
-        let cid = part
-            .content_id()
-            .map(|c| c.trim_matches(['<', '>']).to_ascii_lowercase());
+        let name = part
+            .attachment_name()
+            .map(safe_file_name)
+            .unwrap_or_else(|| default_name(&mime_type));
+        let cid = location_cids
+            .remove(&part.id())
+            .or_else(|| part.content_id().map(body::cid_key));
         let size = part.decoded_len();
-        let inline = mime_type.starts_with("image/")
-            && cid.as_ref().is_some_and(|c| referenced_cids.contains(c));
-        if inline
-            && size <= MAX_INLINE_IMAGE
-            && let Some(cid) = &cid
+        // Whatever is not embedded must appear in the list of attachments.
+        let mut inline = false;
+        if size <= MAX_INLINE_IMAGE
+            && mime_type.starts_with("image/")
+            && let Some(cid) = cid.filter(|c| referenced_cids.contains(c))
         {
             let data = base64::engine::general_purpose::STANDARD.encode(part.decoded());
-            inline_images.insert(cid.clone(), format!("data:{mime_type};base64,{data}"));
+            inline_images.insert(cid, format!("data:{mime_type};base64,{data}"));
+            inline = true;
         }
         attachments.push(Attachment {
             part: part.id(),
-            name: part
-                .attachment_name()
-                .map(safe_file_name)
-                .unwrap_or_else(|| default_name(&mime_type)),
+            name,
             mime_type,
             size,
             inline,
         });
     }
 
+    let sealed = text
+        .as_deref()
+        .is_none_or(|t| t.trim().is_empty())
+        .then(|| sealed(&root))
+        .flatten();
     MessageContent {
         text,
-        html,
+        html: (!html_parts.is_empty()).then(|| html_parts.join("\n")),
         attachments,
+        sealed,
+        html_parts,
         inline_images,
     }
+}
+
+/// The body as HTML, one entry per part, or nothing if it is only text. For
+/// pictures between the texts, the part they come from is returned as well.
+///
+/// Mail programs put attachments between pieces of text, and servers append
+/// notices as parts of their own, so showing only the first part would hide
+/// text without a trace.
+fn html_parts(message: &MessageRef<'_>) -> Vec<(String, Option<PartId>)> {
+    let parts: Vec<_> = message.html_body().collect();
+    if !parts.iter().any(|p| matches!(p.kind(), PartKind::Html)) {
+        return Vec::new();
+    }
+    parts
+        .iter()
+        .filter_map(|p| match p.kind() {
+            PartKind::Html => Some((body::part_text(p)?, None)),
+            PartKind::Text => Some((text_to_html(&body::part_text(p)?), None)),
+            _ => {
+                let ct = p.content_type()?;
+                let mime = format!("{}/{}", ct.ctype(), ct.subtype()?);
+                let mime = safe_raster_image_mime(&mime, p.attachment_name().unwrap_or(""))?;
+                (p.decoded_len() <= MAX_INLINE_IMAGE).then(|| {
+                    let data = base64::engine::general_purpose::STANDARD.encode(p.decoded());
+                    let html = format!("<p><img src=\"data:{mime};base64,{data}\"></p>");
+                    (html, Some(p.id()))
+                })
+            }
+        })
+        .collect()
+}
+
+fn sealed(message: &MessageRef<'_>) -> Option<Sealed> {
+    message.parts().find_map(|part| {
+        if part.is_content_type("multipart", "encrypted") {
+            return Some(Sealed::Encrypted);
+        }
+        if !part.is_content_type("application", "pkcs7-mime")
+            && !part.is_content_type("application", "x-pkcs7-mime")
+        {
+            return None;
+        }
+        let kind = part.content_type()?.attribute("smime-type")?.to_lowercase();
+        match kind.as_str() {
+            "signed-data" => Some(Sealed::Signed),
+            "enveloped-data" | "authenveloped-data" => Some(Sealed::Encrypted),
+            _ => None,
+        }
+    })
 }
 
 /// Returns the decoded bytes of one attachment.
@@ -165,13 +293,14 @@ fn safe_raster_image_mime(mime: &str, name: &str) -> Option<&'static str> {
 }
 
 /// Makes an attachment name safe to use as a file name: no directories, no
-/// control characters, no hidden or empty names.
+/// control characters, no hidden or empty names, nothing that makes
+/// `gpj.exe` read as `exe.jpg`, and short enough for the file system.
 pub fn safe_file_name(name: &str) -> String {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let cleaned: String = leaf
         .chars()
         .map(|c| match c {
-            c if c.is_control() => '_',
+            c if c.is_control() || is_direction_mark(c) => '_',
             ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             c => c,
         })
@@ -180,8 +309,30 @@ pub fn safe_file_name(name: &str) -> String {
     if cleaned.is_empty() {
         "anhang".into()
     } else {
-        cleaned.chars().take(200).collect()
+        shorten_file_name(cleaned)
     }
+}
+
+/// Invisible characters that change the direction text is displayed in.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Cuts the middle, not the extension. File systems limit names to 255 bytes
+/// (not characters); some room is left for ` (2)`.
+fn shorten_file_name(name: &str) -> String {
+    const MAX_BYTES: usize = 200;
+    if name.len() <= MAX_BYTES {
+        return name.to_string();
+    }
+    let extension = name
+        .rfind('.')
+        .map(|dot| &name[dot..])
+        .filter(|e| e.len() <= 20)
+        .unwrap_or("");
+    let stem = &name[..name.len() - extension.len()];
+    let end = stem.floor_char_boundary(MAX_BYTES - extension.len());
+    format!("{}{extension}", stem[..end].trim_end())
 }
 
 fn default_name(mime_type: &str) -> String {
@@ -198,6 +349,7 @@ pub struct Rendered {
     pub is_html: bool,
     /// The document is shown on a dark page (see [`render`]).
     pub dark: bool,
+    pub sealed: Option<Sealed>,
 }
 
 /// Renders a message for display. With `allow_remote`, remote images are
@@ -212,22 +364,41 @@ pub fn render(content: &MessageContent, allow_remote: bool, dark: bool) -> Rende
     match &content.html {
         Some(html) => {
             let dark = dark && supports_dark_mode(html);
-            let (body, remote_blocked) =
-                sanitize(html, &content.inline_images, allow_remote, !dark);
+            let parts = match content.html_parts.as_slice() {
+                [] => std::slice::from_ref(html),
+                parts => parts,
+            };
+            let mut bodies = Vec::new();
+            let mut remote_blocked = 0;
+            for part in parts {
+                let (body, blocked) = sanitize(part, &content.inline_images, allow_remote, !dark);
+                let attributes = body_attributes(part, dark);
+                bodies.push((attributes, body));
+                remote_blocked += blocked;
+            }
+            // The only part may colour the whole page; several share it.
+            let (attributes, body) = if bodies.len() == 1 {
+                bodies.remove(0)
+            } else {
+                let divs = bodies.iter().map(|(a, b)| format!("<div{a}>{b}</div>"));
+                (String::new(), divs.collect())
+            };
             Rendered {
-                document: wrap_document(&body, allow_remote, false, dark),
+                document: wrap_document(&body, &attributes, allow_remote, false, dark),
                 remote_blocked,
                 is_html: true,
                 dark,
+                sealed: content.sealed,
             }
         }
         None => {
             let body = text_to_html(content.text.as_deref().unwrap_or(""));
             Rendered {
-                document: wrap_document(&body, false, true, dark),
+                document: wrap_document(&body, "", false, true, dark),
                 remote_blocked: 0,
                 is_html: false,
                 dark,
+                sealed: content.sealed,
             }
         }
     }
@@ -250,6 +421,56 @@ const CLASS_CARRIER: &str = "data-hc";
 /// Whether a mail declares its own dark design.
 pub fn supports_dark_mode(html: &str) -> bool {
     RE_DARK_SUPPORT.is_match(html)
+}
+
+static RE_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+static RE_BODY_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)<body(\s(?:[^>"']|"[^"]*"|'[^']*')*)>"#).unwrap());
+static RE_BODY_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\s([a-z]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
+});
+static RE_COLOR_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]+)$").unwrap());
+
+/// The `class` and `style` of the mail's own `<body>` as attributes for the
+/// element that takes its place; the clean-up removes the tag itself. Without
+/// its background, white text would stand on a white page.
+///
+/// On a dark page only the class stays: there the mail's own dark rules
+/// decide, as with the old colour attributes elsewhere.
+fn body_attributes(html: &str, dark: bool) -> String {
+    // Newsletters often carry a second <body> for Outlook inside a comment.
+    let html = RE_COMMENT.replace_all(html, "");
+    let Some(tag) = RE_BODY_TAG.captures(&html) else {
+        return String::new();
+    };
+    let (mut class, mut colors, mut style) = (String::new(), String::new(), String::new());
+    for c in RE_BODY_ATTR.captures_iter(&tag[1]) {
+        let value = c
+            .get(2)
+            .or(c.get(3))
+            .or(c.get(4))
+            .map_or("", |m| m.as_str().trim());
+        let is_color = RE_COLOR_VALUE.is_match(value);
+        match c[1].to_ascii_lowercase().as_str() {
+            "class" => class = value.to_string(),
+            "bgcolor" if is_color => colors.push_str(&format!("background-color:{value};")),
+            "text" if is_color => colors.push_str(&format!("color:{value};")),
+            "style" => style = decode_entities(value),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    if !class.is_empty() {
+        out.push_str(&format!(" class=\"{}\"", escape(&decode_entities(&class))));
+    }
+    if !dark && !(colors.is_empty() && style.is_empty()) {
+        // Remote backgrounds are not worth a second way in; nothing is
+        // counted here because the page is complete without them.
+        let css = clean_css(&style, &HashMap::new(), false, true, &AtomicUsize::new(0));
+        out.push_str(&format!(" style=\"{}\"", escape(&format!("{colors}{css}"))));
+    }
+    out
 }
 
 static RE_CID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)cid:([^"'\s>)]+)"#).unwrap());
@@ -377,12 +598,58 @@ fn sanitize(
             format!(
                 "{}{}{}",
                 &c[1],
-                clean_css(&c[2], allow_remote, force_light, &blocked),
+                clean_css(&c[2], inline_images, allow_remote, force_light, &blocked),
                 &c[3]
             )
         })
         .into_owned();
-    (body, blocked.load(Ordering::Relaxed))
+    (keep_image_sizes(&body), blocked.load(Ordering::Relaxed))
+}
+
+static RE_IMG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<img((?:\s+[^\s=>"]+="[^"]*")*)>"#).unwrap());
+static RE_IMG_SIZE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\s(width|height)="\s*([0-9]{1,5})\s*(px|%)?\s*""#).unwrap());
+
+/// Passes the size an image declares on to the style sheet of the document.
+///
+/// Images shrink to the width of the page, so their height has to follow.
+/// Following the *picture* is wrong for stretched one-pixel images, which old
+/// mails draw lines and gaps with: 600 × 1 would become 600 × 600. So the
+/// height follows the declared proportions. Custom properties leave the
+/// mail's own style rules in charge.
+fn keep_image_sizes(html: &str) -> String {
+    RE_IMG
+        .replace_all(html, |c: &regex::Captures<'_>| {
+            let attributes = &c[1];
+            // Blocked images take no space, whatever size they declare.
+            if !attributes.contains(" src=\"") {
+                return c[0].to_string();
+            }
+            let (mut width, mut height) = (None, None);
+            for size in RE_IMG_SIZE.captures_iter(attributes) {
+                let relative = size.get(3).is_some_and(|u| u.as_str() == "%");
+                let pixels = (!relative).then(|| size[2].to_string());
+                match &size[1] {
+                    "width" => width = pixels,
+                    _ => height = pixels,
+                }
+            }
+            let Some(height) = height.filter(|h| h != "0") else {
+                return c[0].to_string();
+            };
+            let size = match width.filter(|w| w != "0") {
+                Some(width) => format!("--hc-ratio:{width}/{height};"),
+                None => format!("--hc-height:{height}px;"),
+            };
+            if attributes.contains(" style=\"") {
+                let attributes = attributes.replacen(" style=\"", &format!(" style=\"{size}"), 1);
+                format!("<img{attributes}>")
+            } else {
+                format!("<img{attributes} style=\"{size}\">")
+            }
+        })
+        .into_owned()
 }
 
 /// Normalises untrusted CSS: comments and escapes are resolved first (so
@@ -390,7 +657,13 @@ fn sanitize(
 /// legacy script hooks are removed and remote `url()`s are blocked unless
 /// allowed. The CSP would stop the loads anyway; this keeps the first layer
 /// honest and lets the UI count what was blocked.
-fn clean_css(css: &str, allow_remote: bool, force_light: bool, blocked: &AtomicUsize) -> String {
+fn clean_css(
+    css: &str,
+    inline: &HashMap<String, String>,
+    allow_remote: bool,
+    force_light: bool,
+    blocked: &AtomicUsize,
+) -> String {
     let plain = decode_css_escapes(&strip_css_comments(css));
     // An unknown value makes the media query false, so dark rules never apply.
     let plain = if force_light {
@@ -422,6 +695,11 @@ fn clean_css(css: &str, allow_remote: bool, force_light: bool, blocked: &AtomicU
         let lower = target.to_ascii_lowercase();
         if lower.starts_with("data:image/") || (allow_remote && lower.starts_with("https://")) {
             c[0].to_string()
+        } else if let Some(image) = lower
+            .strip_prefix("cid:")
+            .and_then(|cid| inline.get(&body::cid_key(cid)))
+        {
+            format!("url(\"{image}\")")
         } else {
             if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//")
             {
@@ -503,7 +781,9 @@ fn filter_attribute<'u>(
     match (element, attribute) {
         ("img", "src") => {
             if let Some(cid) = lower.strip_prefix("cid:") {
-                return inline.get(cid).map(|d| Cow::Owned(d.clone()));
+                return inline
+                    .get(&body::cid_key(cid))
+                    .map(|d| Cow::Owned(d.clone()));
             }
             if lower.starts_with("data:image/") {
                 return Some(Cow::Borrowed(value));
@@ -518,6 +798,11 @@ fn filter_attribute<'u>(
             None
         }
         (_, "background") => {
+            if let Some(cid) = lower.strip_prefix("cid:") {
+                return inline
+                    .get(&body::cid_key(cid))
+                    .map(|d| Cow::Owned(d.clone()));
+            }
             if !allow_remote && (lower.starts_with("http") || lower.starts_with("//")) {
                 blocked.fetch_add(1, Ordering::Relaxed);
             }
@@ -538,7 +823,7 @@ fn filter_attribute<'u>(
         // light bands around dark content; on a dark page that CSS decides.
         (_, "bgcolor") if !force_light => None,
         (_, "style") => {
-            let mut css = clean_css(value, allow_remote, force_light, blocked);
+            let mut css = clean_css(value, inline, allow_remote, force_light, blocked);
             if !force_light && has_white_bg_without_color(&css) {
                 if !css.trim_end().ends_with(';') {
                     css.push(';');
@@ -611,7 +896,13 @@ fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn wrap_document(body: &str, allow_remote: bool, plain: bool, dark: bool) -> String {
+fn wrap_document(
+    body: &str,
+    body_attributes: &str,
+    allow_remote: bool,
+    plain: bool,
+    dark: bool,
+) -> String {
     let img_src = if allow_remote {
         "data: https:"
     } else {
@@ -639,12 +930,12 @@ fn wrap_document(body: &str, allow_remote: bool, plain: bool, dark: bool) -> Str
          <style>\
          html{{color-scheme:{scheme};}}\
          body{{margin:16px;{font}color:{fg};background:{bg};overflow-wrap:anywhere;}}\
-         img{{max-width:100%;height:auto;}}\
+         img{{max-width:100%;height:var(--hc-height,auto);aspect-ratio:var(--hc-ratio,auto);}}\
          a{{color:{link};}}\
          .plain div{{white-space:pre-wrap;}}\
          .q1{{color:{quote};border-left:3px solid #1698b5;padding-left:8px;}}\
          .q2{{color:#6b6460;border-left:3px solid #df7618;padding-left:8px;}}\
-         </style></head><body>{body}</body></html>"
+         </style></head><body{body_attributes}>{body}</body></html>"
     )
 }
 
@@ -898,5 +1189,224 @@ mod tests {
         };
         assert!(!render(&c, false, true).document.contains("bgcolor"));
         assert!(render(&c, false, false).document.contains("bgcolor"));
+    }
+
+    /// A `multipart/<kind>` message from complete parts.
+    fn multipart(kind: &str, parts: &[&str]) -> Vec<u8> {
+        let mut raw = format!(
+            "From: a@example.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/{kind}; boundary=b\r\n\r\n"
+        );
+        for part in parts {
+            raw.push_str(&format!("--b\r\n{part}\r\n"));
+        }
+        raw.push_str("--b--\r\n");
+        raw.into_bytes()
+    }
+
+    const PDF: &str = "Content-Type: application/pdf; name=a.pdf\r\n\
+        Content-Disposition: inline; filename=a.pdf\r\n\r\nx";
+
+    #[test]
+    fn text_after_an_attachment_is_shown() {
+        let raw = multipart(
+            "mixed",
+            &[
+                "Content-Type: text/html\r\n\r\n<p>Anfang</p><!-- offen",
+                PDF,
+                "Content-Type: text/html\r\n\r\n<p>Ende</p>",
+            ],
+        );
+        let c = parse(&raw);
+        let doc = render(&c, false, false).document;
+        assert!(doc.contains("Anfang") && doc.contains("Ende"), "{doc}");
+        let text = c.text.unwrap();
+        assert!(text.contains("Anfang") && text.contains("Ende"), "{text}");
+        assert_eq!(c.attachments.len(), 1);
+
+        let raw = multipart(
+            "mixed",
+            &[
+                "Content-Type: text/plain\r\n\r\nAnfang",
+                PDF,
+                "Content-Type: text/plain\r\n\r\nEnde",
+            ],
+        );
+        let c = parse(&raw);
+        assert_eq!(c.text.as_deref(), Some("Anfang\n\nEnde"));
+        let rendered = render(&c, false, true);
+        assert!(!rendered.is_html && rendered.dark);
+        assert!(rendered.document.contains("Ende"));
+    }
+
+    #[test]
+    fn text_and_an_appended_html_notice_are_both_shown() {
+        let raw = multipart(
+            "mixed",
+            &[
+                "Content-Type: text/plain\r\n\r\nHallo <Max>",
+                "Content-Type: text/html\r\n\r\n<p>Hinweis</p>",
+            ],
+        );
+        let doc = render(&parse(&raw), false, false).document;
+        assert!(
+            doc.contains("Hallo &lt;Max&gt;") && doc.contains("Hinweis"),
+            "{doc}"
+        );
+
+        // Alternatives stay alternatives.
+        let raw = multipart(
+            "alternative",
+            &[
+                "Content-Type: text/plain\r\n\r\nNur Text",
+                "Content-Type: text/html\r\n\r\n<p>Schön</p>",
+            ],
+        );
+        let c = parse(&raw);
+        assert_eq!(c.text.as_deref(), Some("Nur Text"));
+        assert!(!render(&c, false, false).document.contains("Nur Text"));
+    }
+
+    #[test]
+    fn pictures_between_texts_are_shown_and_can_be_saved() {
+        let png = "Content-Type: image/png; name=f.png\r\nContent-Disposition: inline; filename=f.png\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=";
+        let html = "Content-Type: text/html\r\n\r\n<p>Hallo</p>";
+        let c = parse(&multipart("mixed", &[html, png, html]));
+        assert_eq!(c.attachments.len(), 1);
+        assert!(!c.attachments[0].inline);
+        let doc = render(&c, false, false).document;
+        assert_eq!(doc.matches("data:image/png").count(), 1);
+
+        let text = "Content-Type: text/plain\r\n\r\nHallo";
+        let c = parse(&multipart("mixed", &[text, png, text]));
+        assert_eq!(c.attachments.len(), 1);
+        assert!(c.html.is_none());
+
+        // Placed by the mail itself: once, and not in the list.
+        let png = png.replacen("\r\n", "\r\nContent-ID: <f@x>\r\n", 1);
+        let html = "Content-Type: text/html\r\n\r\n<img src=\"cid:f%40x\">";
+        let c = parse(&multipart("related", &[html, &png]));
+        assert!(c.attachments[0].inline);
+        let doc = render(&c, false, false).document;
+        assert_eq!(doc.matches("data:image/png").count(), 1);
+    }
+
+    #[test]
+    fn embedded_images_work_by_address_and_as_background() {
+        let png = "Content-Type: image/png\r\nContent-Location: https://x.example/a.png\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=";
+        let html = "Content-Type: text/html\r\n\r\n<img src=\"https://x.example/a.png\">";
+        let r = render(&parse(&multipart("related", &[html, png])), false, false);
+        assert!(r.document.contains("<img src=\"data:image/png"));
+        assert_eq!(r.remote_blocked, 0);
+
+        let png = png.replace(
+            "Content-Location: https://x.example/a.png",
+            "Content-ID: <a@x>",
+        );
+        let html = "Content-Type: text/html\r\n\r\n<style>.k{background:url(cid:a@x)}</style>\
+            <p style=\"background:url('cid:a@x')\">a</p><table background=\"cid:a@x\"><tr><td>b</table>";
+        let r = render(&parse(&multipart("related", &[html, &png])), false, false);
+        assert_eq!(r.document.matches("data:image/png").count(), 3);
+    }
+
+    #[test]
+    fn images_too_large_to_embed_are_listed() {
+        let data =
+            base64::engine::general_purpose::STANDARD.encode(vec![1u8; MAX_INLINE_IMAGE + 1]);
+        let jpg = format!(
+            "Content-Type: image/jpeg; name=foto.jpg\r\nContent-ID: <f@x>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{data}"
+        );
+        let html = "Content-Type: text/html\r\n\r\n<img src=\"cid:f@x\">";
+        let c = parse(&multipart("related", &[html, &jpg]));
+        assert_eq!(c.attachments.len(), 1);
+        assert!(!c.attachments[0].inline);
+    }
+
+    #[test]
+    fn the_mails_page_colours_are_kept() {
+        let doc = |html: &str, dark| {
+            let c = MessageContent {
+                html: Some(html.into()),
+                ..Default::default()
+            };
+            render(&c, false, dark).document
+        };
+        let html = "<!--[if mso]><body class=\"mso\"><![endif]--><body class=\"k\" bgcolor=\"#000000\" \
+            text=white style='margin:0;background-image:url(https://t.example/x)' onload=\"x()\"><p>a</p></body>";
+        let out = doc(html, false);
+        assert!(
+            out.contains(
+                "<body class=\"k\" style=\"background-color:#000000;color:white;margin:0;background-image:none\">"
+            ),
+            "{out}"
+        );
+        // Values cannot leave the attribute.
+        let out = doc(
+            "<body bgcolor='red\"><script>' style='a:\"><script>'>x",
+            false,
+        );
+        assert!(!out.contains("<script>") && !out.contains("red"), "{out}");
+
+        let own_dark = "<style>@media (prefers-color-scheme: dark){.k{background:#111}}</style>\
+            <body class=\"k\" bgcolor=\"#ffffff\">a</body>";
+        assert!(doc(own_dark, true).contains("<body class=\"k\">"));
+    }
+
+    #[test]
+    fn stretched_images_keep_their_declared_shape() {
+        let (out, _) = clean(
+            r#"<img src="data:image/gif;base64,AA" width="600" height="1" alt="a>b"><img src="data:image/gif;base64,AA" width="100%" height="2" style="color:red"><img src="https://t.example/x" width="600" height="400">"#,
+        );
+        assert!(out.contains(r#"style="--hc-ratio:600/1;""#), "{out}");
+        assert!(
+            out.contains(r#"style="--hc-height:2px;color:red""#),
+            "{out}"
+        );
+        assert!(!out.contains("600/400"), "blocked images take no space");
+    }
+
+    #[test]
+    fn long_and_deceptive_file_names_are_repaired() {
+        let name = safe_file_name(&format!("{}.pdf", "ä".repeat(210)));
+        assert!(name.len() <= 200 && name.ends_with("ä.pdf"), "{name}");
+        assert_eq!(safe_file_name(&"a".repeat(300)).len(), 200);
+        assert_eq!(
+            safe_file_name("Rechnung\u{202e}fdp.exe"),
+            "Rechnung_fdp.exe"
+        );
+    }
+
+    #[test]
+    fn sealed_messages_are_recognised() {
+        let sealed = |ct: &str| {
+            parse(format!("From: a@example.org\r\nContent-Type: {ct}\r\n\r\nMIIB").as_bytes())
+                .sealed
+        };
+        let smime = "application/pkcs7-mime; name=smime.p7m; smime-type=";
+        assert_eq!(
+            sealed(&format!("{smime}enveloped-data")),
+            Some(Sealed::Encrypted)
+        );
+        assert_eq!(sealed(&format!("{smime}signed-data")), Some(Sealed::Signed));
+        assert_eq!(sealed("application/pdf"), None);
+        let pgp = multipart(
+            "encrypted",
+            &[
+                "Content-Type: application/pgp-encrypted\r\n\r\nVersion: 1",
+                "Content-Type: application/octet-stream\r\n\r\nx",
+            ],
+        );
+        assert_eq!(parse(&pgp).sealed, Some(Sealed::Encrypted));
+        // Readable text with an encrypted attachment is not sealed.
+        let mixed = multipart(
+            "mixed",
+            &[
+                "Content-Type: text/plain\r\n\r\nHallo",
+                "Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\nx",
+            ],
+        );
+        assert_eq!(parse(&mixed).sealed, None);
     }
 }

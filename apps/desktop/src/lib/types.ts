@@ -144,7 +144,14 @@ export interface Attachment {
 }
 
 export interface MessageView {
-  rendered: { document: string; remote_blocked: number; is_html: boolean; dark: boolean }
+  rendered: {
+    document: string
+    remote_blocked: number
+    is_html: boolean
+    dark: boolean
+    /** Why there is no text to show although the message has some. */
+    sealed?: 'encrypted' | 'signed' | null
+  }
   attachments: Attachment[]
   otp_code?: string | null
 }

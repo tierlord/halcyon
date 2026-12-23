@@ -2010,6 +2010,7 @@ dependencies = [
  "keyring",
  "lettre",
  "mail-parser",
+ "percent-encoding",
  "regex",
  "reqwest",
  "roxmltree",
