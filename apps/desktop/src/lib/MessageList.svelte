@@ -5,6 +5,7 @@
   import Icon from './Icon.svelte'
   import { getBrandLogo, subscribeLogos } from './brandLogos'
   import { holdsBack, logoAddress } from './phishing'
+  import { keyHint } from './shortcuts.svelte'
   import { accountLabel, initials, listDate } from './format'
   import { isFlagged, isSeen, type MessageSummary, type MessageTurnInfo } from './types'
 
@@ -18,8 +19,14 @@
     chatMode = false,
     sentReplies = new Map<string, MessageSummary[]>(),
     turns = new Map<number, MessageTurnInfo>(),
+    picked = $bindable(new Set<number>()),
+    canJunk = false,
     onselect,
     onclosecase,
+    onread,
+    onflag,
+    onjunk,
+    ondelete,
   }: {
     title: string
     messages: MessageSummary[]
@@ -30,8 +37,16 @@
     chatMode?: boolean
     sentReplies?: Map<string, MessageSummary[]>
     turns?: Map<number, MessageTurnInfo>
+    /** Mails picked to be handled together; independent of the opened one. */
+    picked?: Set<number>
+    /** Every account of the picked mails has a spam folder to move them to. */
+    canJunk?: boolean
     onselect: (id: number) => void
     onclosecase?: () => void
+    onread: (mails: MessageSummary[], on: boolean) => void
+    onflag: (mails: MessageSummary[], on: boolean) => void
+    onjunk: (mails: MessageSummary[]) => void
+    ondelete: (mails: MessageSummary[]) => void
   } = $props()
 
   let listEl: HTMLUListElement | undefined = $state()
@@ -213,7 +228,130 @@
     }
     expandedThreadKeys = next
   }
+
+  function isExpanded(group: ThreadGroup): boolean {
+    return (
+      group.isThread && (expandedThreadKeys.has(group.key) || group.items.some((m) => m.id === selectedId))
+    )
+  }
+
+  // ----- picking several mails ---------------------------------------------
+
+  /**
+   * Own replies are only shown along with a thread; they live in the Sent
+   * folder. Picking the thread must not take them, or deleting it in the
+   * inbox would delete sent mail too.
+   */
+  const listedIds = $derived(new Set(messages.map((m) => m.id)))
+  const pickedMails = $derived(messages.filter((m) => picked.has(m.id)))
+  const allPicked = $derived(messages.length > 0 && pickedMails.length === messages.length)
+  const anyUnread = $derived(pickedMails.some((m) => !isSeen(m)))
+  const allFlagged = $derived(pickedMails.length > 0 && pickedMails.every(isFlagged))
+
+  function idsOf(group: ThreadGroup): number[] {
+    return group.items.filter((m) => listedIds.has(m.id)).map((m) => m.id)
+  }
+
+  /** What is on screen from top to bottom; a folded thread is one row. */
+  const rows = $derived.by((): number[][] => {
+    if (chatMode) return messages.map((m) => [m.id])
+    return threadGroups.flatMap((g) => (isExpanded(g) ? idsOf(g).map((id) => [id]) : [idsOf(g)]))
+  })
+
+  // A range runs from the anchor to the head. What was picked before it began
+  // stays picked, so the range can shrink again without losing the rest.
+  let anchorId: number | null = null
+  let headId: number | null = null
+  let beforeRange = new Set<number>()
+
+  function rowOf(id: number | null): number {
+    return id == null ? -1 : rows.findIndex((r) => r.includes(id))
+  }
+
+  function toggle(ids: number[]) {
+    if (ids.length === 0) return
+    const next = new Set(pickedMails.map((m) => m.id))
+    const on = !ids.every((id) => next.has(id))
+    for (const id of ids) {
+      if (on) next.add(id)
+      else next.delete(id)
+    }
+    picked = next
+    beforeRange = next
+    anchorId = headId = ids[0]
+  }
+
+  function pickRange(ids: number[]) {
+    if (ids.length === 0) return
+    // Nothing picked yet: the range starts at the mail being read.
+    if (pickedMails.length === 0 || rowOf(anchorId) < 0) {
+      beforeRange = new Set(pickedMails.map((m) => m.id))
+      anchorId = rowOf(selectedId) >= 0 ? selectedId : ids[0]
+    }
+    const from = rowOf(anchorId)
+    const at = ids.map(rowOf)
+    const range = rows.slice(Math.min(from, ...at), Math.max(from, ...at) + 1).flat()
+    headId = ids[0]
+    picked = new Set([...beforeRange, ...range])
+  }
+
+  function onRowClick(e: MouseEvent, ids: number[], open: () => void) {
+    if (e.shiftKey) {
+      pickRange(ids)
+    } else if (e.ctrlKey || e.metaKey) {
+      // As in other mail programs, the mail being read counts as the first one.
+      if (pickedMails.length === 0 && selectedId != null && listedIds.has(selectedId) && !ids.includes(selectedId)) {
+        picked = new Set([selectedId])
+      }
+      toggle(ids)
+    } else {
+      open()
+    }
+  }
+
+  /** Shift+click would otherwise mark text between the two rows. */
+  function onListMouseDown(e: MouseEvent) {
+    if (e.shiftKey) e.preventDefault()
+  }
+
+  /** Shift+arrow: moves the end of the range by one row. */
+  export function extendPick(delta: number) {
+    if (rows.length === 0) return
+    const fresh = pickedMails.length === 0 || rowOf(headId) < 0
+    const from = rowOf(fresh ? selectedId : headId)
+    const to = from < 0 ? 0 : Math.min(rows.length - 1, Math.max(0, from + delta))
+    pickRange(rows[to])
+    listEl?.querySelector(`[data-row~="${rows[to][0]}"]`)?.scrollIntoView({ block: 'nearest' })
+  }
+
+  export function togglePick(id: number) {
+    if (listedIds.has(id)) toggle([id])
+  }
+
+  export function pickAll() {
+    picked = new Set(listedIds)
+    beforeRange = picked
+    anchorId = headId = null
+  }
 </script>
+
+{#snippet pick(ids: number[], label: string)}
+  {@const count = ids.filter((id) => picked.has(id)).length}
+  <button
+    type="button"
+    class="pick"
+    class:on={count > 0}
+    role="checkbox"
+    aria-checked={count === 0 ? false : count === ids.length ? true : 'mixed'}
+    aria-label={`Auswählen: ${label}`}
+    title="Auswählen (Umschalt+Klick wählt alles dazwischen)"
+    onclick={(e) => (e.shiftKey ? pickRange(ids) : toggle(ids))}
+  >
+    <span class="box" aria-hidden="true">
+      {#if count === ids.length}<Icon name="check" size={13} />{:else if count > 0}<span class="part"></span>{/if}
+    </span>
+  </button>
+{/snippet}
 
 {#snippet face(m: MessageSummary)}
   {@const logo = logoOf(m)}
@@ -232,7 +370,58 @@
 {/snippet}
 
 <section class="list" aria-label={title}>
-  <header>
+  <header class:picking={pickedMails.length > 0}>
+    {#if pickedMails.length > 0}
+    {@const n = pickedMails.length}
+    <div class="pick-bar" role="toolbar" aria-label="Ausgewählte Mails">
+      <button type="button" class="tool" onclick={() => (picked = new Set())} title="Auswahl aufheben (Esc)" aria-label="Auswahl aufheben">
+        <Icon name="x" size={16} />
+      </button>
+      <span class="pick-count" role="status">{n}<span class="pick-word">&nbsp;ausgewählt</span></span>
+      {#if !allPicked}
+        <button type="button" class="pick-all" onclick={pickAll} title="Alle in dieser Liste auswählen (Strg+A)">Alle</button>
+      {/if}
+      <span class="pick-gap"></span>
+      <button
+        type="button"
+        class="tool"
+        onclick={() => onread(pickedMails, anyUnread)}
+        title={(anyUnread ? 'Als gelesen markieren' : 'Als ungelesen markieren') + keyHint('U')}
+        aria-label={anyUnread ? 'Als gelesen markieren' : 'Als ungelesen markieren'}
+      >
+        <Icon name={anyUnread ? 'mailopen' : 'mail'} size={17} />
+      </button>
+      <button
+        type="button"
+        class="tool"
+        onclick={() => onflag(pickedMails, !allFlagged)}
+        title={(allFlagged ? 'Markierung entfernen' : 'Markieren') + keyHint('S')}
+        aria-label={allFlagged ? 'Markierung entfernen' : 'Markieren'}
+      >
+        <Icon name="star" size={17} filled={allFlagged} />
+      </button>
+      {#if canJunk}
+        <button
+          type="button"
+          class="tool"
+          onclick={() => onjunk(pickedMails)}
+          title="In den Spam-Ordner"
+          aria-label="In den Spam-Ordner"
+        >
+          <Icon name="warning" size={17} />
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="tool danger"
+        onclick={() => ondelete(pickedMails)}
+        title="Löschen (Entf)"
+        aria-label="Löschen"
+      >
+        <Icon name="trash" size={17} />
+      </button>
+    </div>
+    {:else}
     <div class="head-left">
       {#if chatMode && onclosecase}
         <button type="button" class="back-btn" onclick={onclosecase} title="Zurück zur normalen Liste">
@@ -242,13 +431,21 @@
       <h1>{title}</h1>
     </div>
     <span class="meta">{loading ? 'Lädt …' : `${messages.length} Nachrichten`}</span>
+    {/if}
   </header>
 
   {#if !loading && messages.length === 0}
     <p class="empty">Hier ist nichts. Herrlich ruhig.</p>
   {/if}
 
-  <ul bind:this={listEl} class:chat-list={chatMode} aria-label={title}>
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <ul
+    bind:this={listEl}
+    class:chat-list={chatMode}
+    class:picking={pickedMails.length > 0}
+    aria-label={title}
+    onmousedown={onListMouseDown}
+  >
     {#if chatMode}
       {#each messages as m (m.id)}
         {@const unread = !isSeen(m)}
@@ -260,10 +457,14 @@
           class:case-highlighted={highlightedIds.includes(m.id)}
           class:chat-in={!isOutgoing}
           class:chat-out={isOutgoing}
+          class:picked={picked.has(m.id)}
+          data-row={m.id}
         >
+          {@render pick([m.id], m.header.subject ?? '(kein Betreff)')}
           <button
+            class="row"
             aria-current={m.id === selectedId ? 'true' : undefined}
-            onclick={() => onselect(m.id)}
+            onclick={(e) => onRowClick(e, [m.id], () => onselect(m.id))}
           >
             <span class="dot" aria-hidden="true"></span>{#if unread}<span class="sr-only">Ungelesen: </span>{/if}
             {@render face(m)}
@@ -285,8 +486,8 @@
       {#each threadGroups as group (group.key)}
         {@const m = group.latest}
         {@const badge = turnBadge(m)}
-        {@const containsSelected = group.items.some((item) => item.id === selectedId)}
-        {@const isExpanded = group.isThread && (expandedThreadKeys.has(group.key) || containsSelected)}
+        {@const expanded = isExpanded(group)}
+        {@const ids = idsOf(group)}
         {@const isHighlighted = group.items.some((item) => highlightedIds.includes(item.id))}
 
         {#if !group.isThread}
@@ -296,11 +497,15 @@
             class:selected={m.id === selectedId}
             class:unread
             class:case-highlighted={isHighlighted}
+            class:picked={picked.has(m.id)}
+            data-row={m.id}
           >
+            {@render pick(ids, m.header.subject ?? '(kein Betreff)')}
             <button
-            aria-current={m.id === selectedId ? 'true' : undefined}
-            onclick={() => onselect(m.id)}
-          >
+              class="row"
+              aria-current={m.id === selectedId ? 'true' : undefined}
+              onclick={(e) => onRowClick(e, ids, () => onselect(m.id))}
+            >
               <span class="dot" aria-hidden="true"></span>{#if unread}<span class="sr-only">Ungelesen: </span>{/if}
               {@render face(faceOf(group))}
               <span class="from">
@@ -323,19 +528,24 @@
         {:else}
           <li
             class="thread-item"
-            class:expanded={isExpanded}
+            class:expanded
             class:unread={group.hasUnread}
             class:case-highlighted={isHighlighted}
+            class:picked={ids.length > 0 && ids.every((id) => picked.has(id))}
+            data-row={expanded ? undefined : ids.join(' ')}
           >
+            {#if ids.length > 0}
+              {@render pick(ids, `Unterhaltung ${cleanSubject(m.header.subject)}`)}
+            {/if}
             <button
               type="button"
-              class="thread-toggle"
-              onclick={() => toggleThread(group.key)}
-              aria-expanded={isExpanded}
-              title={isExpanded ? 'Unterhaltung zuklappen' : 'Unterhaltung aufklappen'}
+              class="row thread-toggle"
+              onclick={(e) => onRowClick(e, ids, () => toggleThread(group.key))}
+              aria-expanded={expanded}
+              title={expanded ? 'Unterhaltung zuklappen' : 'Unterhaltung aufklappen'}
             >
               <span class="dot" aria-hidden="true"></span>{#if group.hasUnread}<span class="sr-only">Ungelesen: </span>{/if}
-              <span class="thread-chevron" class:rotated={isExpanded} aria-hidden="true">
+              <span class="thread-chevron" class:rotated={expanded} aria-hidden="true">
                 <Icon name="chevronRight" size={13} />
               </span>
               {@render face(faceOf(group))}
@@ -351,12 +561,12 @@
               </time>
               <span class="subject">
                 {#if group.hasAttachments}<Icon name="paperclip" size={13} />{/if}
-                {cleanSubject(m.header.subject)}{#if !isExpanded && m.preview}<span class="preview"> – {m.preview}</span>{/if}
+                {cleanSubject(m.header.subject)}{#if !expanded && m.preview}<span class="preview"> – {m.preview}</span>{/if}
               </span>
-              {#if showAccount && !isExpanded}<span class="account">{accountLabel(m.account_email)}</span>{/if}
+              {#if showAccount && !expanded}<span class="account">{accountLabel(m.account_email)}</span>{/if}
             </button>
 
-            {#if !isExpanded}
+            {#if !expanded}
               <div class="thread-stack-lip" aria-hidden="true"></div>
             {:else}
               <div class="thread-messages" transition:slide={{ duration: EXPAND_MS, easing: cubicOut }}>
@@ -371,8 +581,10 @@
                     class:out={isOutgoing}
                     class:selected={item.id === selectedId}
                     class:unread={itemUnread}
+                    class:picked={picked.has(item.id)}
+                    data-row={item.id}
                     aria-current={item.id === selectedId ? 'true' : undefined}
-                    onclick={() => onselect(item.id)}
+                    onclick={(e) => onRowClick(e, listedIds.has(item.id) ? [item.id] : [], () => onselect(item.id))}
                   >
                     <div class="thread-msg-top">
                       <span class="thread-msg-sender">
@@ -400,6 +612,7 @@
 
 <style>
   .list {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -438,7 +651,7 @@
     overflow-y: auto;
     flex: 1;
   }
-  li > button {
+  li > .row {
     position: relative;
     overflow: hidden;
     width: 100%;
@@ -498,10 +711,10 @@
     position: relative;
     z-index: 1;
   }
-  li > button:hover {
+  li > .row:hover {
     background: var(--hover);
   }
-  li.selected > button {
+  li.selected > .row {
     background: var(--selection);
     box-shadow: inset 3px 0 0 var(--highlight);
   }
@@ -591,7 +804,7 @@
   .back-btn:hover {
     background: var(--hover);
   }
-  li.case-highlighted > button,
+  li.case-highlighted > .row,
   li.thread-item.case-highlighted {
     background: color-mix(in srgb, var(--highlight) 12%, transparent);
     box-shadow: inset 3px 0 0 var(--highlight);
@@ -709,20 +922,169 @@
     overflow: hidden;
   }
 
+  /* Picking several mails. The box covers the sender's picture and shows on
+     hover, on focus and while anything is picked. */
+  li {
+    position: relative;
+  }
+  .pick {
+    position: absolute;
+    /* Row padding, dot column and gap; the pictures keep their place. */
+    left: 32px;
+    top: 9px;
+    z-index: 2;
+    width: 32px;
+    height: 40px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius);
+    background: var(--bg);
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+  .pick:hover,
+  .pick:focus-visible,
+  li:hover > .pick,
+  .picking .pick {
+    opacity: 1;
+  }
+  /* The row's own background, so the picture below does not shine through. */
+  li:hover > .pick {
+    background: var(--hover);
+  }
+  li.selected > .pick,
+  li.picked > .pick {
+    background: var(--selection);
+  }
+  .thread-item > .pick {
+    background: var(--surface-raised);
+  }
+  /* A folded thread's row has a border, which moves its picture by 1px. */
+  .thread-item:not(.expanded) > .pick {
+    left: 33px;
+    top: 10px;
+  }
+  .thread-item.expanded > .pick {
+    background: var(--surface);
+  }
+  .thread-item:hover > .pick {
+    background: var(--hover);
+  }
+  .thread-item.picked > .pick {
+    background: var(--selection);
+  }
+  .box {
+    width: 18px;
+    height: 18px;
+    display: grid;
+    place-items: center;
+    border: 1.5px solid var(--text-muted);
+    border-radius: 5px;
+    background: var(--surface-raised);
+  }
+  .pick.on .box {
+    border-color: var(--accent-fill);
+    background: var(--accent-fill);
+    color: var(--on-accent-fill);
+  }
+  .part {
+    width: 8px;
+    height: 2px;
+    border-radius: 1px;
+    background: currentColor;
+  }
+  li.picked > .row,
+  li.thread-item.picked > .row,
+  .thread-msg.picked {
+    background: var(--selection);
+  }
+  /* Same height as the title it replaces, so no row moves under the pointer. */
+  header {
+    box-sizing: border-box;
+    height: 52px;
+  }
+  header.picking {
+    align-items: center;
+    padding-block: 10px;
+  }
+  .pick-bar {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin: 0 -8px;
+  }
+  .pick-count {
+    font-weight: 650;
+    white-space: nowrap;
+    margin: 0 4px;
+  }
+  .pick-gap {
+    flex: 1;
+  }
+  .tool,
+  .pick-all {
+    flex: none;
+    height: 32px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--accent-text);
+  }
+  .tool {
+    width: 32px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+  }
+  .pick-all {
+    padding: 0 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .tool:hover,
+  .pick-all:hover {
+    background: var(--hover);
+  }
+  .tool.danger {
+    color: var(--danger);
+  }
+  @container (max-width: 330px) {
+    .pick-word {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pick {
+      transition: none;
+    }
+  }
+
   /* Case chat mode */
+  li.chat-out > .pick {
+    /* The bubble is 86% wide and sits on the right. */
+    left: calc(14% + 32px);
+  }
   ul.chat-list {
     display: flex;
     flex-direction: column;
     gap: 8px;
     padding-top: 6px;
   }
-  li.chat-in > button {
+  li.chat-in > .row {
     max-width: 92%;
     margin-right: auto;
     background: var(--surface-raised);
     border: 1px solid var(--border);
   }
-  li.chat-out > button {
+  li.chat-out > .row {
     max-width: 86%;
     margin-left: auto;
     background: var(--selection);

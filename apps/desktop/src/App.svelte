@@ -245,10 +245,10 @@
     return map
   })
   const displayedMessages = $derived.by(() => {
-    if (!activeCase) return messages
+    if (!activeCase) return hiddenMails.size > 0 ? messages.filter((m) => !hiddenMails.has(m.id)) : messages
     const set = new Set(activeCase.messageIds)
     return messagePool
-      .filter((m) => set.has(m.id))
+      .filter((m) => set.has(m.id) && !hiddenMails.has(m.id))
       .sort((a, b) => (a.header.date ?? 0) - (b.header.date ?? 0))
   })
   const searching = $derived(query.trim().length > 0)
@@ -429,14 +429,19 @@
   /** Applies a flag change locally at once; the backend syncs it later. */
   async function setFlag(ids: number[], flag: 'seen' | 'flagged', on: boolean) {
     const name = flag === 'seen' ? '\\Seen' : '\\Flagged'
-    for (const m of messages) {
-      if (!ids.includes(m.id)) continue
-      const flags = m.header.flags.filter((f) => f !== name)
-      if (on) flags.push(name)
-      m.header.flags = flags
+    const wanted = new Set(ids)
+    // The mail of a case is not in the list, but shown and flagged like it.
+    for (const list of [messages, caseMessages, replyMessages, recentMessages]) {
+      for (const m of list) {
+        if (!wanted.has(m.id)) continue
+        const flags = m.header.flags.filter((f) => f !== name)
+        if (on) flags.push(name)
+        m.header.flags = flags
+      }
     }
     try {
       await api.setFlag(ids, flag, on)
+      if (api.isMock) mockRev += 1
       if (flag === 'seen') refreshOverview()
     } catch (e) {
       errors = [...errors, String(e)]
@@ -452,12 +457,13 @@
     setFlag([m.id], 'flagged', !isFlagged(m))
   }
 
-  let confirmDelete: MessageSummary | null = $state(null)
+  /** Mails in the trash about to go for good, with any others picked along. */
+  let confirmDelete: MessageSummary[] | null = $state(null)
 
   async function deleteMessage(m: MessageSummary, confirmed = false) {
     // Messages in the trash are deleted for good: ask first.
     if (m.folder_role === 'trash' && !confirmed) {
-      confirmDelete = m
+      confirmDelete = [m]
       return
     }
     confirmDelete = null
@@ -472,6 +478,55 @@
     } catch (e) {
       errors = [...errors, String(e)]
     }
+  }
+
+  // ----- several mails at once ---------------------------------------------
+
+  let messageList: ReturnType<typeof MessageList> | undefined = $state()
+  let picked = $state.raw<Set<number>>(new Set())
+  /** Only what is still listed: a sync may have taken a picked mail away. */
+  const pickedMails = $derived(picked.size > 0 ? displayedMessages.filter((m) => picked.has(m.id)) : [])
+
+  // Another list, another selection: nothing out of sight may stay picked.
+  const listKey = $derived(JSON.stringify([section, view, query.trim(), selectedCaseId]))
+  $effect(() => {
+    void listKey
+    picked = new Set()
+  })
+
+  function setFlagOn(mails: MessageSummary[], flag: 'seen' | 'flagged', on: boolean) {
+    const has = flag === 'seen' ? isSeen : isFlagged
+    const ids = mails.filter((m) => has(m) !== on).map((m) => m.id)
+    if (ids.length > 0) void setFlag(ids, flag, on)
+  }
+
+  function mailCount(n: number): string {
+    return n === 1 ? '1 Mail' : `${n} Mails`
+  }
+
+  function deletePicked(mails: MessageSummary[]) {
+    // The trash is the end of the line: no "Rückgängig", so ask first.
+    if (mails.some((m) => m.folder_role === 'trash')) {
+      confirmDelete = mails
+      return
+    }
+    removeLater(mails.map((m) => m.id), `${mailCount(mails.length)} gelöscht`, api.deleteMessages)
+  }
+
+  async function deleteConfirmed(mails: MessageSummary[]) {
+    if (mails.length === 1) return deleteMessage(mails[0], true)
+    confirmDelete = null
+    const ids = mails.map((m) => m.id)
+    setHiddenMails(ids, true)
+    await removeNow(ids, api.deleteMessages)
+  }
+
+  function junkPicked(mails: MessageSummary[]) {
+    removeLater(
+      mails.map((m) => m.id),
+      `${mailCount(mails.length)} in den Spam-Ordner verschoben`,
+      api.moveToJunk,
+    )
   }
 
   /** Bumped after a change in the browser preview, whose sample data is not reactive. */
@@ -821,10 +876,11 @@
   })
 
   function moveSelection(delta: number) {
-    if (messages.length === 0) return
-    const index = messages.findIndex((m) => m.id === selectedId)
-    const next = index < 0 ? 0 : Math.min(messages.length - 1, Math.max(0, index + delta))
-    selectedId = messages[next].id
+    const list = messages.filter((m) => !hiddenMails.has(m.id))
+    if (list.length === 0) return
+    const index = list.findIndex((m) => m.id === selectedId)
+    const next = index < 0 ? 0 : Math.min(list.length - 1, Math.max(0, index + delta))
+    selectedId = list[next].id
   }
 
   // Development-only animation test bench (design/interaktion.md):
@@ -851,6 +907,10 @@
     if (motionLab) return
     if (outboxOpen || safetyOpen || closing) return
     if (accountDialogOpen || composing || menu || confirmEmpty || shortcutsOpen) return
+    if (confirmDelete) {
+      if (e.key === 'Escape') confirmDelete = null
+      return
+    }
     const typing =
       e.target instanceof HTMLInputElement ||
       e.target instanceof HTMLTextAreaElement ||
@@ -866,7 +926,20 @@
       if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
         e.preventDefault()
         searchInput?.focus()
+      } else if (!typing && section === 'mail' && (e.ctrlKey || e.metaKey) && e.key === 'a') {
+        e.preventDefault()
+        messageList?.pickAll()
       }
+      return
+    }
+    if (section === 'mail' && e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault()
+      messageList?.extendPick(e.key === 'ArrowDown' ? 1 : -1)
+      return
+    }
+    if (e.key === 'Escape' && pickedMails.length > 0) {
+      e.preventDefault()
+      picked = new Set()
       return
     }
     // Single character keys can fire by accident (speech input, a slipped
@@ -887,6 +960,15 @@
     } else if (e.key === 'c') {
       e.preventDefault()
       newMessage()
+    } else if (section === 'mail' && selected && e.key === 'x') {
+      messageList?.togglePick(selected.id)
+    } else if (pickedMails.length > 0 && e.key === 'u') {
+      setFlagOn(pickedMails, 'seen', pickedMails.some((m) => !isSeen(m)))
+    } else if (pickedMails.length > 0 && e.key === 's') {
+      setFlagOn(pickedMails, 'flagged', !pickedMails.every(isFlagged))
+    } else if (pickedMails.length > 0 && (e.key === 'Delete' || e.key === '#')) {
+      e.preventDefault()
+      deletePicked(pickedMails)
     } else if (selected && e.key === 'r') {
       e.preventDefault()
       reply(selected, 'reply')
@@ -1012,7 +1094,7 @@
   }
 
   /**
-   * Mail deleted from "Heute": hidden at once, moved to the trash when the undo
+   * Mail deleted or moved to spam: hidden at once, moved when the undo
    * window ends (or the next undoable action starts). The core cannot bring a
    * deleted mail back, so the deletion itself waits.
    */
@@ -1027,27 +1109,44 @@
     hiddenMails = next
   }
 
-  function deleteFromToday(ids: number[], label: string) {
+  function removeLater(ids: number[], label: string, remove: (ids: number[]) => Promise<number>) {
     if (ids.length === 0) return
     setHiddenMails(ids, true)
+    picked = new Set()
+    // Closed rather than moved on: the next mail would count as read.
+    if (selectedId != null && ids.includes(selectedId)) selectedId = null
     offerUndo({
       label,
       undo: () => setHiddenMails(ids, false),
-      commit: async () => {
-        try {
-          await api.deleteMessages(ids)
-          const gone = new Set(ids)
-          messages = messages.filter((x) => !gone.has(x.id))
-          if (selectedId != null && gone.has(selectedId)) selectedId = null
-          if (api.isMock) mockRev += 1
-          refreshOverview()
-          // Stays hidden: the pool may still hold the mail until the next load.
-        } catch (e) {
-          setHiddenMails(ids, false)
-          errors = [...errors, String(e)]
-        }
-      },
+      commit: () => removeNow(ids, remove),
     })
+  }
+
+  /** Removes mails that are hidden already; shows them again if that fails. */
+  async function removeNow(ids: number[], remove: (ids: number[]) => Promise<number>) {
+    try {
+      await remove(ids)
+      const gone = new Set(ids)
+      const stays = (m: MessageSummary) => !gone.has(m.id)
+      messages = messages.filter(stays)
+      caseMessages = caseMessages.filter(stays)
+      replyMessages = replyMessages.filter(stays)
+      recentMessages = recentMessages.filter(stays)
+      if (selectedId != null && gone.has(selectedId)) selectedId = null
+      if (api.isMock) mockRev += 1
+      // A list requested before the removal may still hold the mail; ask anew.
+      void load()
+      refreshOverview()
+    } catch (e) {
+      errors = [...errors, String(e)]
+    } finally {
+      // Never left hidden: the database gives a freed id to the next new mail.
+      setHiddenMails(ids, false)
+    }
+  }
+
+  function deleteFromToday(ids: number[], label: string) {
+    removeLater(ids, label, api.deleteMessages)
   }
 
   function setTurnStatus(messageId: number, info: MessageTurnInfo | undefined) {
@@ -1387,6 +1486,13 @@
     {:else}
     <div bind:this={contentEl} class="content" style:--list-w="{listWidth}px">
       <MessageList
+        bind:this={messageList}
+        bind:picked
+        canJunk={pickedMails.length > 0 && pickedMails.every(hasJunkFolder)}
+        onread={(mails, on) => setFlagOn(mails, 'seen', on)}
+        onflag={(mails, on) => setFlagOn(mails, 'flagged', on)}
+        onjunk={junkPicked}
+        ondelete={deletePicked}
         {title}
         messages={displayedMessages}
         {selectedId}
@@ -1574,8 +1680,16 @@
   </div>
 {/if}
 
+{#if section === 'mail' && pendingUndo}
+  <div class="toast undo" class:above={toast !== null} role="status">
+    <span>{pendingUndo.label}</span>
+    <button type="button" class="toast-btn" onclick={undoLast}>Rückgängig</button>
+  </div>
+{/if}
+
 {#if confirmDelete}
-  {@const m = confirmDelete}
+  {@const mails = confirmDelete}
+  {@const inTrash = mails.filter((m) => m.folder_role === 'trash').length}
   <div class="confirm-backdrop" role="presentation" onclick={() => (confirmDelete = null)}>
     <div
       class="confirm-box"
@@ -1586,10 +1700,22 @@
       onkeydown={(e) => e.key === 'Escape' && (confirmDelete = null)}
     >
       <h2 id="confirm-title">Endgültig löschen?</h2>
-      <p>„{m.header.subject ?? '(kein Betreff)'}" liegt schon im Papierkorb und wird auch auf dem Server gelöscht. Das lässt sich nicht rückgängig machen.</p>
+      <p>
+        {#if mails.length === 1}
+          „{mails[0].header.subject ?? '(kein Betreff)'}" liegt schon im Papierkorb und wird auch auf dem Server
+          gelöscht. Das lässt sich nicht rückgängig machen.
+        {:else if inTrash === mails.length}
+          {inTrash} Mails liegen schon im Papierkorb und werden auch auf dem Server gelöscht. Das lässt sich nicht
+          rückgängig machen.
+        {:else}
+          {inTrash} der {mails.length} ausgewählten Mails {inTrash === 1 ? 'liegt' : 'liegen'} schon im Papierkorb und
+          {inTrash === 1 ? 'wird' : 'werden'} endgültig gelöscht, auch auf dem Server. Die übrigen kommen in den
+          Papierkorb.
+        {/if}
+      </p>
       <div class="confirm-actions">
         <button type="button" class="btn" onclick={() => (confirmDelete = null)}>Abbrechen</button>
-        <button type="button" class="btn danger" onclick={() => deleteMessage(m, true)}>Endgültig löschen</button>
+        <button type="button" class="btn danger" onclick={() => deleteConfirmed(mails)}>Endgültig löschen</button>
       </div>
     </div>
   </div>
@@ -1658,6 +1784,9 @@
     color: var(--snow);
     box-shadow: 0 8px 30px color-mix(in srgb, var(--pitch-black) 35%, transparent);
     font-size: 13px;
+  }
+  .toast.undo.above {
+    bottom: 72px;
   }
   .toast.failed {
     background: color-mix(in srgb, var(--danger) 85%, var(--pitch-black));
