@@ -219,6 +219,7 @@
   })
   const liveStates = $derived(Object.values(live))
   const liveOffline = $derived(liveStates.filter((s) => s.state === 'offline'))
+  const liveRefused = $derived(liveStates.filter((s) => s.state === 'refused'))
 
   const messagePool = $derived.by(() => {
     if (api.isMock) {
@@ -1263,7 +1264,23 @@
 
       <div class="status" aria-live="polite">
         {#if api.isMock}<span class="mock">Testdaten</span>{/if}
-        {#if liveStates.length}
+        {#if liveRefused.length}
+          <button
+            class="refused"
+            title={liveRefused
+              .map(
+                (s) =>
+                  `${s.email}: Der Server nimmt die Anmeldung nicht an. Halcyon versucht es nicht weiter, bis du das Passwort neu eingibst.`,
+              )
+              .join('\n')}
+            onclick={() => (accountDialogOpen = true)}
+          >
+            <span class="dot"></span>
+            {liveRefused.length === 1
+              ? `${accountLabel(liveRefused[0].email)}: Passwort prüfen`
+              : `${liveRefused.length} Konten: Passwort prüfen`}
+          </button>
+        {:else if liveStates.length}
           <span
             class="live"
             class:offline={liveOffline.length > 0}
@@ -1273,7 +1290,7 @@
                   ? `${s.email}: live`
                   : s.state === 'polling'
                     ? `${s.email}: wird alle 5 Minuten geprüft`
-                    : `${s.email}: offline – ${s.error}`,
+                    : `${s.email}: offline${s.state === 'offline' ? ` – ${s.error}` : ''}`,
               )
               .join('\n')}
           >
@@ -1829,6 +1846,25 @@
     color: var(--text-muted);
   }
   .live.offline .dot {
+    background: var(--ochre);
+  }
+  .refused {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px;
+    border: 1px solid var(--ochre);
+    border-radius: 99px;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .refused .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
     background: var(--ochre);
   }
   .mock {

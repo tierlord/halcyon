@@ -5,10 +5,8 @@
 //! deleted or moved elsewhere, and takes over flag changes made on other
 //! devices – with CONDSTORE only the changed ones, otherwise all flags.
 
-use futures::TryStreamExt;
-
 use crate::Result;
-use crate::imap::{self, Capabilities, Credentials, HEADER_FIELDS, ImapSession};
+use crate::imap::{self, Capabilities, Credentials, ImapSession, is_refusal, store_flags};
 use crate::model::{Account, FolderRole, PendingChange};
 use crate::store::Store;
 
@@ -154,8 +152,26 @@ pub async fn sync_account(
     Ok(report)
 }
 
+/// What a mailbox looked like when it was selected; anything that arrives or
+/// disappears afterwards changes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    exists: u32,
+    uid_next: Option<u32>,
+}
+
+impl From<&async_imap::types::Mailbox> for Seen {
+    fn from(mailbox: &async_imap::types::Mailbox) -> Self {
+        Seen {
+            exists: mailbox.exists,
+            uid_next: mailbox.uid_next,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FolderResult {
+    seen: Seen,
     new_messages: usize,
     bodies: usize,
     removed: usize,
@@ -187,7 +203,11 @@ async fn sync_folder(
         .folder_by_id(folder_id)?
         .ok_or_else(|| crate::Error::Other(format!("folder {path} vanished")))?;
     let last_seen = folder.last_seen_uid;
-    let mut result = FolderResult::default();
+    let mut result = FolderResult {
+        seen: Seen::from(&mailbox),
+        ..FolderResult::default()
+    };
+    let mut flags_complete = true;
     let mut restore: Vec<u32> = Vec::new();
 
     // Changes to messages we already have: deletions and flags.
@@ -195,7 +215,7 @@ async fn sync_folder(
         let existing: std::collections::HashSet<u32> = if mailbox.exists == 0 {
             Default::default()
         } else {
-            session.uid_search("ALL").await?.into_iter().collect()
+            imap::search(session, "ALL").await?
         };
         result.removed = store.delete_missing(folder_id, &existing, last_seen)?;
         restore = store.missing_locally(folder_id, &existing, last_seen)?;
@@ -203,8 +223,7 @@ async fn sync_folder(
             // Another connection may just have deleted them on the server;
             // NOOP brings this session up to date before asking again.
             session.noop().await?;
-            restore = session
-                .uid_search(format!("UID {}", uid_set(&restore)))
+            restore = imap::search(session, &format!("UID {}", uid_set(&restore)))
                 .await?
                 .into_iter()
                 .filter(|uid| *uid <= last_seen)
@@ -219,15 +238,17 @@ async fn sync_folder(
                 (true, Some(modseq)) => format!("(UID FLAGS) (CHANGEDSINCE {modseq})"),
                 _ => "(UID FLAGS)".to_string(),
             };
-            let fetches: Vec<_> = session
-                .uid_fetch(format!("1:{last_seen}"), &query)
-                .await?
-                .try_collect()
-                .await?;
-            let flags: Vec<(u32, Vec<String>)> = fetches
-                .iter()
-                .filter_map(|f| Some((f.uid?, imap::flag_names(f))))
-                .filter(|(uid, _)| *uid <= last_seen)
+            let (messages, refusal) =
+                imap::fetch(session, &format!("1:{last_seen}"), &query).await?;
+            // Flags can wait for the next sync; new mail must not.
+            if let Some(e) = refusal {
+                tracing::warn!(folder = folder_id, error = %e, "the server refused flags");
+                flags_complete = false;
+            }
+            let flags: Vec<(u32, Vec<String>)> = messages
+                .into_iter()
+                .filter(|m| m.uid <= last_seen)
+                .map(|m| (m.uid, m.flags))
                 .collect();
             result.flags_updated = store.apply_server_flags(folder_id, &flags)?;
         }
@@ -241,8 +262,7 @@ async fn sync_folder(
         return Ok(result);
     }
     // "n:*" always matches the highest UID, even if it is below n.
-    let mut uids: Vec<u32> = session
-        .uid_search(format!("UID {}:*", last_seen + 1))
+    let mut uids: Vec<u32> = imap::search(session, &format!("UID {}:*", last_seen + 1))
         .await?
         .into_iter()
         .filter(|&uid| uid > last_seen)
@@ -255,16 +275,12 @@ async fn sync_folder(
         new_messages: uids.len(),
     });
 
-    let query =
-        format!("(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])");
     let mut done = 0;
     for chunk in uids.chunks(FETCH_CHUNK) {
-        let fetches: Vec<_> = session
-            .uid_fetch(uid_set(chunk), &query)
-            .await?
-            .try_collect()
-            .await?;
-        let headers: Vec<_> = fetches.iter().filter_map(imap::header_from_fetch).collect();
+        // One the server cannot deliver now is asked for again by the next
+        // sync, see `missing_locally`.
+        let headers = imap::fetch_headers(session, chunk).await?;
+        result.new_messages += headers.len();
         store.insert_messages(folder_id, &headers)?;
         done += chunk.len();
         on_event(SyncEvent::Progress {
@@ -278,23 +294,14 @@ async fn sync_folder(
     }
     // Only now: if anything above failed, the next sync asks for the same
     // changes again.
-    store.set_highest_modseq(folder_id, mailbox.highest_modseq)?;
-    result.new_messages = uids.len();
+    if flags_complete {
+        store.set_highest_modseq(folder_id, mailbox.highest_modseq)?;
+    }
 
     result.bodies =
         prefetch_bodies(store, session, folder_id, path, prefetch_days, on_event).await?;
     result.bodies += backfill_ledger_bodies(store, session, &folder, on_event).await?;
     Ok(result)
-}
-
-/// Whether the server answered and refused (`NO`, `BAD`), as opposed to a
-/// connection that broke: only a refusal says something about the command.
-fn is_refusal(e: &crate::Error) -> bool {
-    use async_imap::error::Error as E;
-    matches!(
-        e,
-        crate::Error::Imap(E::No(_) | E::Bad(_) | E::Validate(_) | E::Append)
-    )
 }
 
 /// What became of the queued local changes.
@@ -355,9 +362,13 @@ pub async fn flush_changes(
             continue;
         }
         match apply_change(session, caps, op.uid, &op.change).await {
-            Ok(()) => {
+            Ok(Applied::Fully) => {
                 store.complete_op(op.id)?;
                 report.sent += 1;
+            }
+            Ok(Applied::CopiedOnly) => {
+                store.complete_op(op.id)?;
+                report.refused += 1;
             }
             Err(e) => refused(store, &mut report, op.id, e)?,
         }
@@ -378,40 +389,48 @@ fn refused(store: &mut Store, report: &mut FlushReport, op_id: i64, e: crate::Er
     Ok(())
 }
 
+enum Applied {
+    Fully,
+    /// Moved by copying, but the server would not delete the original. Not
+    /// tried again, because every try would add one more copy.
+    CopiedOnly,
+}
+
 async fn apply_change(
     session: &mut ImapSession,
     caps: &Capabilities,
     uid: u32,
     change: &PendingChange,
-) -> Result<()> {
+) -> Result<Applied> {
     let uid = uid.to_string();
     match change {
         PendingChange::AddFlag(flag) => {
-            store_flags(session, &uid, &format!("+FLAGS.SILENT ({flag})")).await
+            store_flags(session, &uid, &format!("+FLAGS.SILENT ({flag})")).await?;
         }
         PendingChange::RemoveFlag(flag) => {
-            store_flags(session, &uid, &format!("-FLAGS.SILENT ({flag})")).await
+            store_flags(session, &uid, &format!("-FLAGS.SILENT ({flag})")).await?;
         }
         PendingChange::MoveTo(target) => {
             if caps.r#move {
                 session.uid_mv(&uid, target).await?;
-                Ok(())
             } else {
                 session.uid_copy(&uid, target).await?;
-                delete_uids(session, caps, &uid).await
+                match delete_uids(session, caps, &uid).await {
+                    Err(e) if is_refusal(&e) => {
+                        tracing::warn!(error = %e, "copied, but the original stays");
+                        return Ok(Applied::CopiedOnly);
+                    }
+                    done => done?,
+                }
             }
         }
-        PendingChange::Expunge => delete_uids(session, caps, &uid).await,
+        PendingChange::Expunge => delete_uids(session, caps, &uid).await?,
         PendingChange::MarkAllSeen => {
-            store_flags(session, &format!("1:{uid}"), "+FLAGS.SILENT (\\Seen)").await
+            store_flags(session, &format!("1:{uid}"), "+FLAGS.SILENT (\\Seen)").await?;
         }
-        PendingChange::EmptyUpTo => delete_uids(session, caps, &format!("1:{uid}")).await,
+        PendingChange::EmptyUpTo => delete_uids(session, caps, &format!("1:{uid}")).await?,
     }
-}
-
-async fn store_flags(session: &mut ImapSession, uid: &str, query: &str) -> Result<()> {
-    let _: Vec<_> = session.uid_store(uid, query).await?.try_collect().await?;
-    Ok(())
+    Ok(Applied::Fully)
 }
 
 /// Deletes the messages of a UID set for good – and only those. Without
@@ -426,11 +445,9 @@ pub(crate) async fn delete_uids(
 ) -> Result<()> {
     if caps.uidplus {
         store_flags(session, set, "+FLAGS.SILENT (\\Deleted)").await?;
-        let _: Vec<_> = session.uid_expunge(set).await?.try_collect().await?;
-        return Ok(());
+        return imap::expunge(session, Some(set)).await;
     }
-    let others: Vec<u32> = session
-        .uid_search(format!("DELETED NOT UID {set}"))
+    let others: Vec<u32> = imap::search(session, &format!("DELETED NOT UID {set}"))
         .await?
         .into_iter()
         .collect();
@@ -438,12 +455,16 @@ pub(crate) async fn delete_uids(
     if !others.is_empty() {
         store_flags(session, &others, "-FLAGS.SILENT (\\Deleted)").await?;
     }
-    store_flags(session, set, "+FLAGS.SILENT (\\Deleted)").await?;
-    let _: Vec<_> = session.expunge().await?.try_collect().await?;
-    if !others.is_empty() {
+    let deleted = async {
+        store_flags(session, set, "+FLAGS.SILENT (\\Deleted)").await?;
+        imap::expunge(session, None).await
+    }
+    .await;
+    // Also after a refusal: the marks belong to the other program.
+    if !others.is_empty() && deleted.as_ref().err().is_none_or(is_refusal) {
         store_flags(session, &others, "+FLAGS.SILENT (\\Deleted)").await?;
     }
-    Ok(())
+    deleted
 }
 
 /// How far back bodies are downloaded ahead of time. Trash only gets recent
@@ -477,7 +498,7 @@ async fn prefetch_bodies(
     let mut done = 0;
     for batch in size_batches(&missing, &sizes) {
         let uids: Vec<u32> = batch.iter().map(|(_, uid)| *uid).collect();
-        let fetched = imap::fetch_raw(session, &uid_set(&uids)).await?;
+        let fetched = imap::fetch_bodies(session, &uids).await?;
         for (uid, raw) in fetched {
             if let Some((id, _)) = batch.iter().find(|(_, u)| *u == uid) {
                 store.store_body(*id, &raw)?;
@@ -517,7 +538,7 @@ async fn backfill_ledger_bodies(
     let mut done = 0;
     for batch in size_batches(&missing, &sizes) {
         let uids: Vec<u32> = batch.iter().map(|(_, uid)| *uid).collect();
-        let fetched = imap::fetch_raw(session, &uid_set(&uids)).await?;
+        let fetched = imap::fetch_bodies(session, &uids).await?;
         for (uid, raw) in fetched {
             if let Some((id, _)) = batch.iter().find(|(_, u)| *u == uid) {
                 store.store_body(*id, &raw)?;
@@ -589,10 +610,36 @@ pub async fn idle_wait(
     let session = tokio::time::timeout(IDLE_END_TIMEOUT, handle.done())
         .await
         .map_err(|_| crate::Error::Other("the server stopped answering".into()))??;
-    // Unsolicited responses (EXISTS, FETCH, …) queue up in a bounded
-    // channel; a long-lived session must empty it or it eventually blocks.
-    while session.unsolicited_responses.try_recv().is_ok() {}
-    Ok((session, matches!(response, IdleResponse::NewData(_))))
+    // Mail that arrives just before or after the wait is announced here and
+    // nowhere else.
+    let late = drain_news(&session);
+    Ok((
+        session,
+        late || matches!(response, IdleResponse::NewData(_)),
+    ))
+}
+
+/// Empties the queue of unsolicited responses and tells whether one of them
+/// announced a change. The queue is bounded: a long-lived session must empty
+/// it, or later announcements are dropped.
+fn drain_news(session: &ImapSession) -> bool {
+    use async_imap::types::UnsolicitedResponse as U;
+    let mut news = false;
+    while let Ok(response) = session.unsolicited_responses.try_recv() {
+        news |= matches!(response, U::Exists(_) | U::Expunge(_));
+    }
+    news
+}
+
+/// Selects the inbox for [`idle_wait`] and tells whether it changed since
+/// `seen`. While other folders are checked the server says nothing about the
+/// inbox, and IDLE only reports what happens from now on: without this look,
+/// mail that arrived in between would wait for the next change.
+pub async fn return_to_inbox(session: &mut ImapSession, path: &str, seen: Seen) -> Result<bool> {
+    let mailbox = session.examine(path).await?;
+    // Covered by the comparison.
+    drain_news(session);
+    Ok(Seen::from(&mailbox) != seen)
 }
 
 /// Result of a quick inbox sync.
@@ -603,6 +650,8 @@ pub struct InboxReport {
     pub flags_updated: usize,
     /// See [`SyncReport::changes_refused`].
     pub changes_refused: usize,
+    /// The inbox as this sync found it, for [`return_to_inbox`].
+    pub seen: Seen,
 }
 
 /// Brings only the inbox up to date: sends queued changes, then fetches new
@@ -640,6 +689,7 @@ pub async fn sync_inbox(
         removed: r.removed,
         flags_updated: r.flags_updated,
         changes_refused: flushed.refused,
+        seen: r.seen,
     }))
 }
 
@@ -694,7 +744,17 @@ pub async fn sync_changed_folders(
             prefetch_days,
             &mut |_| {},
         )
-        .await?;
+        .await;
+        let r = match r {
+            Ok(r) => r,
+            // One folder the server will not open must not cost the live
+            // connection, or no new mail would arrive at all.
+            Err(e) if is_refusal(&e) => {
+                tracing::warn!(folder = folder.id, error = %e, "the server refused a folder");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         report.new_messages += r.new_messages;
         report.removed += r.removed;
         report.flags_updated += r.flags_updated;
@@ -722,13 +782,9 @@ pub async fn download_message(
 ) -> Result<Vec<u8>> {
     let (mut session, _) = imap::login(&account.imap, credentials).await?;
     session.examine(folder_path).await?;
-    let fetched = imap::fetch_raw(&mut session, &uid.to_string()).await?;
+    let raw = imap::fetch_body(&mut session, uid).await?;
     let _ = session.logout().await;
-    fetched
-        .into_iter()
-        .find(|(u, _)| *u == uid)
-        .map(|(_, raw)| raw)
-        .ok_or_else(|| crate::Error::Other("the message no longer exists on the server".into()))
+    raw.ok_or_else(|| crate::Error::Other("the message no longer exists on the server".into()))
 }
 
 /// Compresses UIDs into an IMAP sequence set: `[9, 3, 4, 5, 1]` → `1,3:5,9`.

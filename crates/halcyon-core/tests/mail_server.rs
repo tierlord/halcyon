@@ -277,6 +277,7 @@ struct SmtpServer {
     port: u16,
     mode: Arc<Mutex<Smtp>>,
     received: Arc<Mutex<Vec<String>>>,
+    greetings: Arc<Mutex<Vec<String>>>,
 }
 
 impl SmtpServer {
@@ -286,6 +287,7 @@ impl SmtpServer {
             port: listener.local_addr().unwrap().port(),
             mode: Arc::new(Mutex::new(Smtp::Accept)),
             received: Arc::default(),
+            greetings: Arc::default(),
         };
         let s = server.clone();
         tokio::spawn(async move {
@@ -304,7 +306,10 @@ impl SmtpServer {
         while let Some(line) = lines.next_line().await.ok()? {
             let mode = *self.mode.lock().unwrap();
             let answer = match line.split(' ').next().unwrap_or("") {
-                "EHLO" => "250-test\r\n250 AUTH PLAIN LOGIN",
+                "EHLO" => {
+                    self.greetings.lock().unwrap().push(line);
+                    "250-test\r\n250 AUTH PLAIN LOGIN"
+                }
                 "AUTH" => "235 ok",
                 "RCPT" if mode == Smtp::RejectForever => "550 no such user",
                 "RCPT" if mode == Smtp::RejectForNow => "451 try again later",
@@ -665,6 +670,8 @@ async fn a_mail_is_sent_once_and_its_copy_filed_later() {
             .any(|e| matches!(e, OutboxEvent::SentCopyDelayed { .. }))
     );
     assert_eq!(state(&store), ["copy_due"]);
+    // The computer's name is nobody's business.
+    assert_eq!(smtp.greetings.lock().unwrap()[0], "EHLO [127.0.0.1]");
     // Even after a restart it is not sent again.
     store.requeue_interrupted_outgoing().unwrap();
 
