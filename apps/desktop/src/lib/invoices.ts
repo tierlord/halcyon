@@ -44,8 +44,10 @@ export interface InvoiceExportReport {
 }
 
 // VITE_HALCYON_MOCK=1 shows the built-in test data even inside the app,
-// e.g. for a first run on a phone without any account.
-const native = isTauri() && import.meta.env.VITE_HALCYON_MOCK !== '1'
+// e.g. for a first run on a phone without any account. A shipped build
+// (see vite.config.ts) has no test data and is always native.
+const native =
+  import.meta.env.HALCYON_SHIP === true || (isTauri() && import.meta.env.VITE_HALCYON_MOCK !== '1')
 
 // ---------------------------------------------------------------- mock data
 

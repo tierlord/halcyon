@@ -1,0 +1,92 @@
+# Builds the Linux packages (AppImage and .deb) when a version tag is pushed,
+# e.g. `git tag v0.2.0 && git push origin v0.2.0`, and puts them into a
+# draft release. The draft is only published by hand, after a look at it.
+name: Pakete
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # The oldest supported Ubuntu: an AppImage runs on systems at least as
+    # new as the one it was built on.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version des Tags passt zur App
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          app=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$app" != "$tag" ]; then
+            echo "Tag $GITHUB_REF_NAME passt nicht zur Version $app in tauri.conf.json" >&2
+            exit 1
+          fi
+
+      - name: Systembibliotheken für Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev \
+            librsvg2-dev libayatana-appindicator3-dev libdbus-1-dev \
+            file patchelf
+
+      - name: Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Pakete bauen
+        working-directory: apps/desktop
+        # The AppImage tools are AppImages themselves; without FUSE on the
+        # runner they unpack instead of mounting.
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          # linuxdeploy's bundled strip fails on newer binaries; tested so.
+          NO_STRIP: 'true'
+          # Client IDs of the OAuth2 app registrations, read at compile time.
+          # Unset secrets leave the sign-in out of the build.
+          HALCYON_GOOGLE_CLIENT_ID: ${{ secrets.HALCYON_GOOGLE_CLIENT_ID }}
+          HALCYON_GOOGLE_CLIENT_SECRET: ${{ secrets.HALCYON_GOOGLE_CLIENT_SECRET }}
+          HALCYON_MICROSOFT_CLIENT_ID: ${{ secrets.HALCYON_MICROSOFT_CLIENT_ID }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm tauri build --bundles deb,appimage
+
+      - name: Prüfsummen
+        working-directory: target/release/bundle
+        run: |
+          mkdir -p ../../../dist-packages
+          cp deb/*.deb appimage/*.AppImage ../../../dist-packages/
+          cd ../../../dist-packages
+          sha256sum * > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halcyon-linux
+          path: dist-packages/
+
+      - name: Release-Entwurf
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist-packages/* \
+            --draft --title "Halcyon $GITHUB_REF_NAME" \
+            --notes "Linux-Pakete: AppImage (läuft ohne Installation) und .deb (Debian, Ubuntu). Prüfsummen in SHA256SUMS."

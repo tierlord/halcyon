@@ -233,6 +233,13 @@ export interface Draft {
   reply_to_local_id: number | null
 }
 
+/** A saved draft (mirrors halcyon_core::drafts::StoredDraft). */
+export interface StoredDraft {
+  id: number
+  draft: Draft
+  updated_at: number
+}
+
 export type OutboxEvent =
   | { state: 'sending'; id: number; subject: string }
   | { state: 'sent'; id: number; subject: string }

@@ -1,21 +1,34 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
+  import * as api from './api'
   import Icon from './Icon.svelte'
   import { formatRecipients, parseRecipients } from './recipients'
-  import type { AccountInfo, Draft } from './types'
+  import type { AccountInfo, Draft, Recipient } from './types'
 
   let {
     initial,
+    draftId = null,
+    session = 0,
     accounts,
     onsend,
     onclose,
+    onkept,
   }: {
     initial: Draft
+    /** The saved draft this editor continues, if any (maybe still being saved). */
+    draftId?: number | null | Promise<number | null>
+    /** Which editor this is, handed back with `onkept`. */
+    session?: number
     accounts: AccountInfo[]
     /** Resolves when queued; rejects with a message to show. */
-    onsend: (draft: Draft) => Promise<void>
+    onsend: (draft: Draft, draftId: number | null) => Promise<void>
     onclose: () => void
+    /** The editor went away and its text was kept as a draft. */
+    onkept?: (session: number, draft: Draft, draftId: Promise<number | null>) => void
   } = $props()
+
+  /** How long typing has to pause before the text is saved locally. */
+  const AUTOSAVE_MS = 1500
 
   // The composer works on its own copy; `initial` only seeds it.
   // svelte-ignore state_referenced_locally
@@ -35,6 +48,18 @@
   let error = $state('')
   let sending = $state(false)
   let confirmDiscard = $state(false)
+  let confirmNoSubject = $state(false)
+  let savedId: number | null = null
+  // svelte-ignore state_referenced_locally
+  const mySession = session
+  /** Sent or thrown away: nothing is kept when the editor goes. */
+  let finished = false
+  let autosaveTimer: ReturnType<typeof setTimeout> | undefined
+  /** Saves run one after another, so a late one cannot undo a newer one. */
+  // svelte-ignore state_referenced_locally
+  let saving: Promise<void> = Promise.resolve(draftId).then((id) => {
+    savedId ??= id ?? null
+  })
   let toInput: HTMLInputElement | undefined = $state()
   let bodyInput: HTMLTextAreaElement | undefined = $state()
 
@@ -51,28 +76,95 @@
     return { ...initial, account_id: accountId, to: t, cc: c, bcc: b, subject, body }
   }
 
-  async function send() {
+  /**
+   * The editor's state for saving, without checks: half-typed addresses are
+   * kept as they are, so nothing the user wrote gets lost.
+   */
+  function snapshot(): Draft {
+    const keep = (input: string): Recipient[] => {
+      const parsed = parseRecipients(input)
+      return [...parsed.recipients, ...parsed.invalid.map((address) => ({ name: null, address }))]
+    }
+    return { ...initial, account_id: accountId, to: keep(to), cc: keep(cc), bcc: keep(bcc), subject, body }
+  }
+
+  function save(leave: boolean) {
+    clearTimeout(autosaveTimer)
+    const d = snapshot()
+    saving = saving.then(async () => {
+      try {
+        savedId = await api.saveDraft(savedId, d, leave)
+      } catch (e) {
+        // Shown, but never in the way of writing on.
+        error = `Entwurf nicht gespeichert: ${e}`
+      }
+    })
+  }
+
+  // Saves locally a moment after typing stops.
+  $effect(() => {
+    void [to, cc, bcc, subject, body, accountId]
+    if (!dirty) return
+    clearTimeout(autosaveTimer)
+    autosaveTimer = setTimeout(() => save(false), AUTOSAVE_MS)
+    return () => clearTimeout(autosaveTimer)
+  })
+
+  // Closing or replacing the editor keeps the text: the draft is saved and
+  // copied to the drafts folder in the background.
+  onDestroy(() => {
+    clearTimeout(autosaveTimer)
+    // Unchanged here: whatever was there is saved already.
+    if (finished || !dirty) return
+    const d = snapshot()
+    save(true)
+    onkept?.(mySession, d, saving.then(() => savedId))
+  })
+
+  async function send(withoutSubject = false) {
     if (sending) return
     const d = draft()
     if (typeof d === 'string') {
       error = d
       return
     }
-    if (!d.subject.trim() && !confirm('Ohne Betreff senden?')) return
+    if (!d.subject.trim() && !withoutSubject) {
+      confirmNoSubject = true
+      return
+    }
+    confirmNoSubject = false
     sending = true
     error = ''
+    clearTimeout(autosaveTimer)
+    await saving
     try {
-      await onsend(d)
+      finished = true
+      await onsend(d, savedId)
     } catch (e) {
+      finished = false
       error = String(e)
       sending = false
     }
   }
 
   function close() {
-    if (dirty && !confirmDiscard) {
+    onclose()
+  }
+
+  async function discard() {
+    if ((dirty || savedId !== null) && !confirmDiscard) {
       confirmDiscard = true
       return
+    }
+    finished = true
+    clearTimeout(autosaveTimer)
+    await saving
+    if (savedId !== null) {
+      try {
+        await api.discardDraft(savedId)
+      } catch {
+        // The draft stays listed; the user can throw it away again.
+      }
     }
     onclose()
   }
@@ -157,11 +249,15 @@
     {#if confirmDiscard}
       <span class="discard-q">Entwurf verwerfen?</span>
       <button type="button" class="btn" onclick={() => (confirmDiscard = false)}>Weiter schreiben</button>
-      <button type="button" class="btn danger" onclick={onclose}>Verwerfen</button>
+      <button type="button" class="btn danger" onclick={discard}>Verwerfen</button>
+    {:else if confirmNoSubject}
+      <span class="discard-q">Ohne Betreff senden?</span>
+      <button type="button" class="btn" onclick={() => (confirmNoSubject = false)}>Betreff ergänzen</button>
+      <button type="button" class="btn primary" onclick={() => send(true)}>Trotzdem senden</button>
     {:else}
-      <span class="hint"><kbd>Strg</kbd>+<kbd>Enter</kbd> sendet</span>
-      <button type="button" class="btn" onclick={close}>Abbrechen</button>
-      <button type="button" class="btn primary" onclick={send} disabled={sending}>
+      <span class="hint"><kbd>Strg</kbd>+<kbd>Enter</kbd> sendet · Schließen behält den Entwurf</span>
+      <button type="button" class="btn" onclick={discard}>Verwerfen</button>
+      <button type="button" class="btn primary" onclick={() => send()} disabled={sending}>
         <Icon name="send" size={16} />
         {sending ? 'Wird gesendet …' : 'Senden'}
       </button>

@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte'
   import { initials, longDate } from './format'
   import { isAppDark } from './theme.svelte'
-  import { checkLink, holdsBack, ISSUE_TEXT, isStrong, type LinkIssue } from './phishing'
+  import { checkLink, holdsBack, ISSUE_TEXT, isStrong, logoAddress, type LinkIssue } from './phishing'
   import { isFlagged, isSeen, type MaskedPreview, type MessageSummary, type MessageView } from './types'
 
   let {
@@ -17,6 +17,7 @@
     hasJunk = false,
     onjunk,
     onacknowledge,
+    oneditdraft,
     embedded = false,
   }: {
     message: MessageSummary | null
@@ -29,6 +30,8 @@
     onjunk?: (m: MessageSummary) => void
     /** "Ich kenne den Absender" (or taking it back); a local note only. */
     onacknowledge?: (m: MessageSummary, on: boolean) => void
+    /** Continue a mail from the drafts folder in the editor. */
+    oneditdraft?: (m: MessageSummary) => void
     /** Inside another card (Heute): no pane chrome, compact toolbar, scrolls within its own max height. */
     embedded?: boolean
   } = $props()
@@ -102,7 +105,7 @@
   const senderLogo = $derived.by(() => {
     void logoVersion
     if (!message || message.folder_role === 'sent' || !message.header.dmarc_pass) return null
-    return getBrandLogo(message.header.from_addr)
+    return getBrandLogo(logoAddress(message))
   })
 
   // Requests can overlap while flipping through messages; only the newest
@@ -147,7 +150,12 @@
   })
 
   async function copyOtp(code: string) {
-    await navigator.clipboard.writeText(code)
+    try {
+      await api.copySecret(code)
+    } catch (e) {
+      notice = String(e)
+      return
+    }
     otpCopied = true
     setTimeout(() => {
       otpCopied = false
@@ -289,6 +297,12 @@
   {#if message}
     {@const h = message.header}
     <div class="actions" class:stuck role="toolbar" aria-label="Aktionen">
+      {#if message.folder_role === 'drafts' && oneditdraft}
+        <button type="button" class="action" onclick={() => oneditdraft(message)}>
+          <Icon name="pencil" size={16} />
+          <span>Weiter bearbeiten</span>
+        </button>
+      {/if}
       <button type="button" class="action" onclick={() => onreply(message, 'reply')} title="Antworten (R)">
         <Icon name="reply" size={16} />
         <span>Antworten</span>
@@ -408,8 +422,9 @@
           <Icon name="copy" size={16} />
           <span>Bestätigungscode erkannt: <strong class="otp-code">{view.otp_code}</strong></span>
           <div class="hint-actions">
-            <button type="button" class="small-btn primary" onclick={() => copyOtp(view!.otp_code!)}>
-              {otpCopied ? 'Kopiert ✓' : 'Code kopieren'}
+            <button type="button" class="small-btn primary" onclick={() => copyOtp(view!.otp_code!)}
+              title="Der Code bleibt eine Minute in der Zwischenablage.">
+              {otpCopied ? 'Kopiert ✓ (1 Minute)' : 'Code kopieren'}
             </button>
           </div>
         </div>
@@ -735,7 +750,7 @@
     color: var(--accent-text);
   }
   .action.on :global(svg) {
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .head {
     padding: 8px 28px 12px;
@@ -971,7 +986,7 @@
     align-items: center;
   }
   .warn-box h2 :global(svg) {
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .warn-box p {
     margin: 6px 0;
@@ -1014,7 +1029,7 @@
   }
   .phish-head :global(svg) {
     flex: none;
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .phish-reasons {
     margin: 8px 0 6px;
@@ -1036,7 +1051,7 @@
   }
   .phish-note :global(svg) {
     flex: none;
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .phish-note span {
     flex: 1 1 220px;

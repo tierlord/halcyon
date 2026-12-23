@@ -645,29 +645,29 @@ async fn run_sync(store: &mut Store, only: Option<&str>) -> Result<()> {
 
     for account in accounts {
         println!("== {}", account.email);
-        let Some(password) = secrets::load(&account.email, SecretKind::ImapPassword)? else {
-            println!("   no password in the keychain, skipping");
-            continue;
+        let credentials = match halcyon_core::oauth::imap_credentials(&account).await {
+            Ok(c) => c,
+            Err(e) => {
+                println!("   cannot log in ({e}), skipping");
+                continue;
+            }
         };
-        let report =
-            sync::sync_account(store, &account, &Credentials::Password(password), |event| {
-                match event {
-                    SyncEvent::FolderStarted { path, new_messages } if new_messages > 0 => {
-                        println!("   {path}: {new_messages} new");
-                    }
-                    SyncEvent::Progress { path, done, total } if total > 1000 => {
-                        println!("   {path}: {done}/{total}");
-                    }
-                    SyncEvent::FolderReset { path } => {
-                        println!("   {path}: server reset the folder, downloading again");
-                    }
-                    SyncEvent::FolderFailed { path, error } => {
-                        println!("   {path}: FAILED – {error}");
-                    }
-                    _ => {}
-                }
-            })
-            .await;
+        let report = sync::sync_account(store, &account, &credentials, |event| match event {
+            SyncEvent::FolderStarted { path, new_messages } if new_messages > 0 => {
+                println!("   {path}: {new_messages} new");
+            }
+            SyncEvent::Progress { path, done, total } if total > 1000 => {
+                println!("   {path}: {done}/{total}");
+            }
+            SyncEvent::FolderReset { path } => {
+                println!("   {path}: server reset the folder, downloading again");
+            }
+            SyncEvent::FolderFailed { path, error } => {
+                println!("   {path}: FAILED – {error}");
+            }
+            _ => {}
+        })
+        .await;
         match report {
             Ok(r) => println!(
                 "   {} folders, {} new messages, {} contents downloaded{}",

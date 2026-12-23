@@ -24,6 +24,7 @@ Rücken blaugrün, Kopf und Flügel schieferblau, Bauch ocker.
 | pitch-black | ochre       | 6.0  | Text auf Ocker-Flächen |
 | blue-green  | snow        | 3.0  | **nur** Icons, Rahmen, Fokusring (≥ 3:1 für Bedienelemente), kein Fließtext |
 | ochre       | snow        | 2.8  | **nur** Flächen und Punkte, immer mit zweitem Merkmal (z. B. fett) |
+| `--attention-text` (Ocker 60 % + pitch-black) | snow | 5.8 | Hinweis-Text im hellen Modus („Braucht dich", „Fällig"); im dunklen Modus reines Ocker |
 
 Mailinhalte werden auf reinem Weiß (`#ffffff`) angezeigt, da sie dafür gestaltet sind.
 
@@ -48,6 +49,9 @@ Schatten, im dunklen durch eine hellere Fläche mit feinem Glanzrand.
 - Text bleibt immer in der normalen Textfarbe. Erreicht er auf der getönten
   Fläche nicht 4,5:1, wird die Tönung abgeschwächt oder weggelassen.
 - Ocker ist keine Kartenfarbe mehr; es bleibt Punkten und Hinweisen vorbehalten.
+- Ungelesen ist kein Hinweis: Viele Mails bleiben absichtlich ungeöffnet. Der
+  Ungelesen-Punkt in Listen ist deshalb neutral (`--unread` = `--text-muted`),
+  zusammen mit fetter Schrift. Ocker-Punkte nur für „braucht dich".
 - Im dunklen Design ist die Karte deutlich farbiger: Verlauf von 42 % auf 14 %
   Markenfarbe, eine gesättigte 4-px-Kante in der Markenfarbe (`--edge-w`), ein
   weicher Schein unter der Karte (`--glow-mix`) und um die Logo-Kachel

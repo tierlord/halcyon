@@ -846,7 +846,7 @@
   .tab-badge.urgent {
     background: color-mix(in srgb, var(--ochre) 18%, var(--surface));
     border-color: color-mix(in srgb, var(--ochre) 45%, var(--border));
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   h1 {
     margin: 0;
@@ -875,7 +875,7 @@
     color: var(--text-muted);
   }
   .group-title.urgent {
-    color: var(--ochre);
+    color: var(--attention-text);
   }
   .cards {
     display: flex;
@@ -1014,7 +1014,7 @@
     background: var(--surface);
   }
   .step-pill.due {
-    color: var(--ochre);
+    color: var(--attention-text);
     font-weight: 600;
   }
   .card-details {

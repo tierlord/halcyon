@@ -2,6 +2,7 @@
 
 import type {
   Draft,
+  StoredDraft,
   OutboxEvent,
   ReplyKind,
   BrandLogo,
@@ -611,7 +612,40 @@ export function onOutbox(handler: (e: OutboxEvent) => void): () => void {
   return () => outboxHandlers.delete(handler)
 }
 
-export function sendMessage(draft: Draft) {
+const mockDrafts = new Map<number, Draft>()
+let nextDraftId = 1
+
+export function saveDraft(id: number | null, draft: Draft): Promise<number> {
+  const key = id ?? nextDraftId++
+  mockDrafts.set(key, JSON.parse(JSON.stringify(draft)) as Draft)
+  return delay(key, 20)
+}
+
+export function discardDraft(id: number): Promise<void> {
+  mockDrafts.delete(id)
+  return delay(undefined, 20)
+}
+
+export function editServerDraft(messageId: number): Promise<StoredDraft> {
+  const m = allMockMessages().find((x) => x.id === messageId)
+  const draft: Draft = {
+    account_id: m?.account_id ?? 0,
+    to: [],
+    cc: [],
+    bcc: [],
+    subject: m?.header.subject ?? '',
+    body: m?.preview ?? '',
+    in_reply_to: null,
+    references: [],
+    reply_to_local_id: null,
+  }
+  const id = nextDraftId++
+  mockDrafts.set(id, draft)
+  return delay({ id, draft, updated_at: Math.floor(Date.now() / 1000) }, 50)
+}
+
+export function sendMessage(draft: Draft, draftId: number | null = null) {
+  if (draftId !== null) mockDrafts.delete(draftId)
   const id = nextSendId++
   const timer = setTimeout(() => {
     pendingSends.delete(id)

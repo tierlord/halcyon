@@ -11,15 +11,19 @@
   --surface-raised: var(--snow);
   --border: color-mix(in srgb, var(--blue-slate) 20%, var(--snow));
   --text: var(--pitch-black);
-  --text-muted: color-mix(in srgb, var(--pitch-black) 62%, var(--snow));
+  --text-muted: color-mix(in srgb, var(--pitch-black) 68%, var(--snow));
   /* Text accent: Blue Slate is the only accent with enough contrast on Snow. */
   --accent-text: var(--blue-slate);
+  /* Ochre as text: on light ground only darkened (pure ochre reaches 2.8:1). */
+  --attention-text: color-mix(in srgb, var(--ochre) 60%, var(--pitch-black));
   --accent-fill: var(--blue-slate);
   --on-accent-fill: var(--snow);
   --highlight: var(--blue-green);
   --selection: color-mix(in srgb, var(--blue-green) 20%, var(--snow));
   --hover: color-mix(in srgb, var(--blue-slate) 11%, var(--snow));
-  --unread: var(--ochre);
+  /* Unread is not urgent: many mails stay unopened on purpose. A quiet dot
+     plus bold text; ochre stays for what really waits for you. */
+  --unread: var(--text-muted);
   --sync-glow: color-mix(in srgb, var(--blue-green) 32%, transparent);
   --danger: #b3261e;
   --wash-mix: 48%;
@@ -91,8 +95,9 @@
     --surface-raised: color-mix(in srgb, var(--snow) 4%, var(--pitch-black));
     --border: color-mix(in srgb, var(--blue-slate) 38%, var(--pitch-black));
     --text: var(--snow);
-    --text-muted: color-mix(in srgb, var(--snow) 62%, var(--pitch-black));
+    --text-muted: color-mix(in srgb, var(--snow) 68%, var(--pitch-black));
     --accent-text: var(--blue-green);
+    --attention-text: var(--ochre);
     --accent-fill: var(--blue-green);
     --on-accent-fill: var(--pitch-black);
     --selection: color-mix(in srgb, var(--blue-slate) 55%, var(--pitch-black));
@@ -138,8 +143,9 @@
   --surface-raised: color-mix(in srgb, var(--snow) 4%, var(--pitch-black));
   --border: color-mix(in srgb, var(--blue-slate) 38%, var(--pitch-black));
   --text: var(--snow);
-  --text-muted: color-mix(in srgb, var(--snow) 62%, var(--pitch-black));
+  --text-muted: color-mix(in srgb, var(--snow) 68%, var(--pitch-black));
   --accent-text: var(--blue-green);
+  --attention-text: var(--ochre);
   --accent-fill: var(--blue-green);
   --on-accent-fill: var(--pitch-black);
   --selection: color-mix(in srgb, var(--blue-slate) 55%, var(--pitch-black));
@@ -201,6 +207,18 @@ input {
 
 button {
   cursor: pointer;
+}
+
+/* Read by screen readers, not shown. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 :focus-visible {
